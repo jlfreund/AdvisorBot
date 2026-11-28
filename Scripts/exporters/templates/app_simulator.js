@@ -2399,10 +2399,29 @@
         taxRates.state_rate ?? (ltcgTop > 0 ? Math.max(0, ltcgTop - Number(taxRates.fed_ltcg_top ?? 0.20) - niitRate) : 0)
       );
       const cashTax = Number(PROJECT_CFG?.sim_cash_interest_tax_rate ?? ordTop);
-      const base = (BASE_SIM_ASSETS || []).filter(a => !a.is_hypothetical).map(a => ({
-        ...a,
-        tranches: Array.isArray(a.tranches) ? a.tranches.map(t => ({ ...t })) : [],
-      }));
+      const hMult = (typeof simHoldingsMultiplier === "number" && Number.isFinite(simHoldingsMultiplier))
+        ? Math.max(0.0, Math.min(5.0, simHoldingsMultiplier))
+        : 1.0;
+      const scaleHoldings = Math.abs(hMult - 1.0) > 1e-9;
+      const base = (BASE_SIM_ASSETS || []).filter(a => !a.is_hypothetical).map(a => {
+        const cloneTrs = Array.isArray(a.tranches) ? a.tranches.map(t => ({ ...t })) : [];
+        if (!scaleHoldings || a.is_unvested_goog) {
+          return { ...a, tranches: cloneTrs };
+        }
+        return {
+          ...a,
+          current_value: Math.round((Number(a.current_value) || 0) * hMult * 100) / 100,
+          cost_basis: a.cost_basis != null ? Math.round(Number(a.cost_basis) * hMult * 100) / 100 : a.cost_basis,
+          shares: a.shares != null ? Math.round(Number(a.shares) * hMult * 1e6) / 1e6 : a.shares,
+          surrender_value: a.surrender_value != null ? Math.round(Number(a.surrender_value) * hMult * 100) / 100 : a.surrender_value,
+          tranches: cloneTrs.map(t => ({
+            ...t,
+            current_value: t.current_value != null ? Math.round(Number(t.current_value) * hMult * 100) / 100 : t.current_value,
+            cost_basis: t.cost_basis != null ? Math.round(Number(t.cost_basis) * hMult * 100) / 100 : t.cost_basis,
+            shares: t.shares != null ? Math.round(Number(t.shares) * hMult * 1e6) / 1e6 : t.shares,
+          })),
+        };
+      });
       const baseById = Object.fromEntries(base.map(a => [a.id, a]));
       const investorsMeta = _getSimInvestorsMeta();
       const hyps = normalizeHypotheticalAssets(simHypotheticalAssets);
@@ -7168,6 +7187,87 @@
     window.onStressBroadBounceInput = onStressBroadBounceInput;
     window.onStressStockBounceInput = onStressStockBounceInput;
 
+    function _getBaseVestedHoldingsTotal() {
+      return (BASE_SIM_ASSETS || []).reduce((sum, a) => {
+        if (!a || a.is_hypothetical || a.is_unvested_goog) return sum;
+        return sum + (Number(a.current_value) || 0);
+      }, 0);
+    }
+
+    let _simHoldingsScaleBound = false;
+    function _bindSimHoldingsScaleControls() {
+      if (_simHoldingsScaleBound || typeof document === "undefined") return;
+      const box = document.getElementById("sim-holdings-scale-slider-box");
+      const sl = document.getElementById("sim-holdings-scale-slider");
+      if (!box || !sl || typeof sl.addEventListener !== "function") return;
+      _simHoldingsScaleBound = true;
+      sl.addEventListener("input", () => {
+        onSimHoldingsScaleInput(sl.value, false);
+      });
+      box.addEventListener("click", evt => {
+        const btn = evt.target && evt.target.closest ? evt.target.closest("[data-sim-holdings-reset]") : null;
+        if (!btn) return;
+        onSimHoldingsScaleInput(1.0, true, btn.id || "sim-holdings-scale-pill");
+      });
+    }
+
+    function onSimHoldingsScaleInput(v, isButtonClick = false, controlId = "sim-holdings-scale-pill") {
+      const num = (v != null && v !== "") ? Number(v) : 1.0;
+      simHoldingsMultiplier = Number.isFinite(num) ? Math.max(0.0, Math.min(5.0, Math.round(num * 100) / 100)) : 1.0;
+      updateSimHoldingsScaleDOM();
+      setActiveSimComputingControl(controlId || "sim-holdings-scale-pill", Boolean(isButtonClick));
+      recomputeSimBars();
+      renderSimChartAndNav();
+      updateSimSummaryDOM();
+      checkSaveDirtyState();
+    }
+    window.onSimHoldingsScaleInput = onSimHoldingsScaleInput;
+
+    function updateSimHoldingsScaleDOM() {
+      _bindSimHoldingsScaleControls();
+      const mult = (typeof simHoldingsMultiplier === "number" && Number.isFinite(simHoldingsMultiplier))
+        ? Math.max(0.0, Math.min(5.0, simHoldingsMultiplier))
+        : 1.0;
+      const baseTot = _getBaseVestedHoldingsTotal();
+      const scaledTot = Math.round(baseTot * mult);
+      const isAtRef = Math.abs(mult - 1.0) < 0.001;
+
+      const sl = document.getElementById("sim-holdings-scale-slider");
+      if (sl && Math.abs(parseFloat(sl.value) - mult) > 0.001) {
+        sl.value = String(mult);
+      }
+      const pill = document.getElementById("sim-holdings-scale-pill");
+      if (pill) {
+        pill.textContent = baseTot > 0 ? `${mult.toFixed(2)}× (${fmtSimAxisUSD(scaledTot)})` : `${mult.toFixed(2)}×`;
+      }
+      const refBtn = document.getElementById("sim-holdings-scale-ref-btn");
+      if (refBtn) {
+        refBtn.textContent = "Ref: 1.0";
+        refBtn.classList.toggle("active", isAtRef);
+        if (typeof _setSimRefTip === "function") {
+          const baseStr = fmtUSD0(Math.round(baseTot));
+          _setSimRefTip(refBtn, {
+            title: `Reference Starting Holdings (1.0× = ${baseStr})`,
+            meaning: `Resets Today's Holdings Scale to 1.00× so every vested holding starts the simulation at 100% of its actual current balance (${baseStr} total today).`,
+            calculation: `Multiplies each vested holding's starting balance, cost basis, share count, and annuity surrender value proportionally in [0.00×..5.00×] while keeping spending, growth rates, SSN benefits, unvested equity grants, and 401(k)/IRA contributions unchanged.`,
+            clickHint: `Click to reset Today's Holdings Scale to 1.0 (${baseStr}).`,
+          });
+        }
+      }
+      const sub = document.getElementById("sim-holdings-scale-subtext");
+      if (sub) {
+        const baseStr = fmtUSD0(Math.round(baseTot));
+        const scaledStr = fmtUSD0(scaledTot);
+        if (isAtRef) {
+          sub.textContent = `Scales today's vested holdings at simulation start (1.00× = ${baseStr} today; budget, growth projections, SSN & retirement contributions unchanged).`;
+        } else {
+          sub.textContent = `Scenario override active: starts simulation at ${mult.toFixed(2)}× today's vested holdings (${scaledStr} vs. ${baseStr} baseline) — budget, growth, SSN & contributions unchanged.`;
+        }
+      }
+      updateSimOverridesSummary();
+    }
+    window.updateSimHoldingsScaleDOM = updateSimHoldingsScaleDOM;
+
     function onSimOptimismInput(v) {
       const num = (v != null) ? Number(v) : 1.0;
       simOptimismMultiplier = Number.isFinite(num) ? Math.max(-2.0, Math.min(2.0, Math.round(num * 100) / 100)) : 1.0;
@@ -7265,6 +7365,10 @@
     function updateSimOverridesSummary() {
       const el = document.getElementById("sim-overrides-summary-subtext");
       if (!el) return;
+      const hMult = (typeof simHoldingsMultiplier === "number" && Number.isFinite(simHoldingsMultiplier)) ? simHoldingsMultiplier : 1.0;
+      const hMultOverridden = Math.abs(hMult - 1.0) >= 0.001;
+      const hMultColor = hMultOverridden ? "#38bdf8" : "#f8fafc";
+
       const mult = typeof simOptimismMultiplier === "number" ? simOptimismMultiplier : 1.0;
       const multOverridden = Math.abs(mult - 1.0) >= 0.001;
       const multColor = multOverridden ? "#38bdf8" : "#f8fafc";
@@ -7303,7 +7407,8 @@
 
       el.innerHTML =
         retPrefix +
-        `Growth Multiplier: <b style="color:${multColor};">${mult.toFixed(2)}&times;</b>` +
+        `Holdings: <b style="color:${hMultColor};">${hMult.toFixed(2)}&times;</b>` +
+        ` &bull; Growth Multiplier: <b style="color:${multColor};">${mult.toFixed(2)}&times;</b>` +
         ` &bull; Monthly Spending: <b style="color:${burnColor};">${curMoStr}</b> (${curYrStr}/yr)` +
         ` &bull; Inflation: <b style="color:${infColor};">${curInf.toFixed(1)}%/yr</b>`;
     }
@@ -8008,7 +8113,7 @@
         unv: simIncludeUnvested, ssn: simIncludeSSN, sa: simIncludeScheduledActions,
         sal: simScheduledActions, order: simAssetOrder, jc: ssnInv0ClaimAge, yc: ssnInv1ClaimAge, cola: ssnColaPct,
         vol: mcSingleStockVolPct, nvol: mcBroadEquityVolPct, corr: mcSingleStockCorr, rm: mcReturnModel, sims: mcSimulations,
-        thr: mcSuccessThresholdUsd, opt: simOptimismMultiplier, bs: simBearShield,
+        thr: mcSuccessThresholdUsd, hm: simHoldingsMultiplier, opt: simOptimismMultiplier, bs: simBearShield,
         mfj: simMarriedFilingJointly, fl: simMinTaxBracketFloor, fees: holdingFeePct, tr: PROJECT_CFG.tax_rates,
         r1: simInvestor1RetirementAge, r2: simInvestor2RetirementAge, wp: buildWorkPlanConfig(),
       });
@@ -8036,7 +8141,7 @@
         totCur, hf: holdingForecasts, halfLives: holdingHalfLives, hyps: simHypotheticalAssets, burn: simAnnualBurn, inf: simInflationPct,
         unv: simIncludeUnvested, ssn: simIncludeSSN, sa: simIncludeScheduledActions,
         sal: simScheduledActions, order: simAssetOrder, jc: ssnInv0ClaimAge, yc: ssnInv1ClaimAge, cola: ssnColaPct,
-        cm: cohortCenterMode, im: cohortInflationMode, from: cohortStartFrom, opt: simOptimismMultiplier, bs: simBearShield,
+        cm: cohortCenterMode, im: cohortInflationMode, from: cohortStartFrom, hm: simHoldingsMultiplier, opt: simOptimismMultiplier, bs: simBearShield,
         mfj: simMarriedFilingJointly, fl: simMinTaxBracketFloor, fees: holdingFeePct, tr: PROJECT_CFG.tax_rates,
         r1: simInvestor1RetirementAge, r2: simInvestor2RetirementAge, wp: buildWorkPlanConfig(),
       });

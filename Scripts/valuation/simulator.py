@@ -1111,17 +1111,70 @@ def _inherit_rollover_owner_if_unset(src_obj: dict[str, Any], dst_obj: dict[str,
         dst_obj["owner_birth_day"] = int(src_obj["owner_birth_day"])
 
 
+def _scale_vested_sim_asset(a: dict[str, Any], mult: float) -> dict[str, Any]:
+    """
+    Scales a vested, non-hypothetical `retirement_sim_assets` entry's starting balance, cost basis,
+    share count, annuity surrender value, and constituent tax-lot tranches by `mult` (`[0.0..5.0]`).
+    Idempotent across repeated `materialize_sim_assets` calls (e.g. `reoptimize_order=True`).
+    """
+    out = copy.deepcopy(a)
+    if out.get("is_hypothetical") or out.get("is_unvested_goog"):
+        return out
+    base_snap = out.get("_unscaled_base")
+    if isinstance(base_snap, dict):
+        for k_b in ("current_value", "cost_basis", "shares", "surrender_value", "tranches"):
+            if k_b in base_snap:
+                out[k_b] = copy.deepcopy(base_snap[k_b])
+    if abs(mult - 1.0) <= 1e-9:
+        out.pop("_unscaled_base", None)
+        return out
+    out["_unscaled_base"] = {
+        "current_value": out.get("current_value"),
+        "cost_basis": out.get("cost_basis"),
+        "shares": out.get("shares"),
+        "surrender_value": out.get("surrender_value"),
+        "tranches": copy.deepcopy(out.get("tranches")) if isinstance(out.get("tranches"), list) else [],
+    }
+    out["current_value"] = round(float(out.get("current_value") or 0.0) * mult, 2)
+    if out.get("cost_basis") is not None:
+        out["cost_basis"] = round(float(out["cost_basis"]) * mult, 2)
+    if out.get("shares") is not None:
+        out["shares"] = round(float(out["shares"]) * mult, 6)
+    if out.get("surrender_value") is not None:
+        out["surrender_value"] = round(float(out["surrender_value"]) * mult, 2)
+    if isinstance(out.get("tranches"), list) and out["tranches"]:
+        scaled_trs: list[dict[str, Any]] = []
+        for tr in out["tranches"]:
+            if not isinstance(tr, dict):
+                continue
+            tr_c = dict(tr)
+            if tr_c.get("current_value") is not None:
+                tr_c["current_value"] = round(float(tr_c["current_value"]) * mult, 2)
+            if tr_c.get("cost_basis") is not None:
+                tr_c["cost_basis"] = round(float(tr_c["cost_basis"]) * mult, 2)
+            if tr_c.get("shares") is not None:
+                tr_c["shares"] = round(float(tr_c["shares"]) * mult, 6)
+            scaled_trs.append(tr_c)
+        out["tranches"] = scaled_trs
+    return out
+
+
 def materialize_sim_assets(
     base_sim_assets: list[dict[str, Any]],
     eff: dict[str, Any],
     payload: dict[str, Any] | None = None,
     rollovers: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Combines actual `retirement_sim_assets` with `$0`-initial-value `simHypotheticalAssets`."""
+    """Combines actual `retirement_sim_assets` (scaled by `simHoldingsMultiplier`) with `$0`-initial-value `simHypotheticalAssets`."""
     from settings import parse_rmd_owner_index
 
     eff = eff or {}
-    assets = [copy.deepcopy(a) for a in (base_sim_assets or []) if not a.get("is_hypothetical")]
+    raw_hm = eff.get("simHoldingsMultiplier")
+    try:
+        h_mult = max(0.0, min(5.0, float(raw_hm))) if (raw_hm is not None and not isinstance(raw_hm, bool) and math.isfinite(float(raw_hm))) else 1.0
+    except (TypeError, ValueError):
+        h_mult = 1.0
+    assets = [_scale_vested_sim_asset(a, h_mult) for a in (base_sim_assets or []) if not a.get("is_hypothetical")]
     hyps = normalize_hypothetical_assets(eff.get("simHypotheticalAssets") or [], payload)
     base_by_id = {a["id"]: a for a in assets if a.get("id")}
     inv_list = _get_investors_meta(payload) if payload else []
@@ -5577,6 +5630,7 @@ def build_effective_settings(
                 hf[fk] = {"growth_pct": round(float(grp["ref_growth_pct"]), 2), "risk_class": rc}
         merged["holdingForecasts"] = hf
         merged["holdingHalfLives"] = {}
+        merged["simHoldingsMultiplier"] = 1.0
         merged["simOptimismMultiplier"] = 1.0
         merged["simAnnualBurn"] = refs["burn_ref_usd"]
         merged["simInflationPct"] = refs["inflation_ref_pct"]
@@ -5600,6 +5654,9 @@ def build_effective_settings(
             ov["simHypotheticalAssets"] = ov.pop("hypothetical_assets")
         if "holding_forecasts" in ov and "holdingForecasts" not in ov:
             ov["holdingForecasts"] = ov.pop("holding_forecasts")
+        for hm_alias in ("holdings_multiplier", "holdings_scale"):
+            if hm_alias in ov and "simHoldingsMultiplier" not in ov:
+                ov["simHoldingsMultiplier"] = ov.pop(hm_alias)
 
         # Apply holdingForecasts patch cleanly without losing existing holdings:
         if isinstance(ov.get("holdingForecasts"), dict):
@@ -7435,6 +7492,7 @@ def solve_simulation(
         "futureNonGoogGrowthPct": (-20.0, 20.0, True, 0.1),
         "simAnnualBurn": (10_000.0, burn_hi, False, 1000.0),
         "simInflationPct": (0.0, 6.0, False, 0.1),
+        "simHoldingsMultiplier": (0.0, 5.0, True, 0.01),
         **{k: (port_lo, port_hi, True, 1000.0) for k in portfolio_value_aliases},
     }
     if primary_sym:
@@ -7458,7 +7516,7 @@ def solve_simulation(
         if is_portfolio_solve:
             return _scale_payload_for_portfolio_value(payload, val, port_start_val), copy.deepcopy(base_eff)
         cand = copy.deepcopy(base_eff)
-        if solve_for in ("simAnnualBurn", "simInflationPct"):
+        if solve_for in ("simAnnualBurn", "simInflationPct", "simHoldingsMultiplier"):
             cand[solve_for] = val
             return payload, cand
         hf = copy.deepcopy(cand.get("holdingForecasts") or {})
@@ -7681,7 +7739,12 @@ def solve_simulation(
     achieved_val, final_sim = eval_metric(solved_exact, fast=False)
     assert final_sim is not None
     is_dollar_solve = solve_for == "simAnnualBurn" or is_portfolio_solve
-    slider_step_val = round(solved_exact / 1000.0) * 1000 if is_dollar_solve else round(solved_exact, 1)
+    if is_dollar_solve:
+        slider_step_val = round(solved_exact / 1000.0) * 1000
+    elif solve_for == "simHoldingsMultiplier":
+        slider_step_val = round(round(solved_exact / 0.05) * 0.05, 2)
+    else:
+        slider_step_val = round(solved_exact, 1)
     if abs(slider_step_val - solved_exact) < 1e-6:
         slider_achieved = achieved_val
     elif (active_lens_base == "range" or is_portfolio_solve) and abs(slider_step_val - solved_exact) <= step * 0.55:

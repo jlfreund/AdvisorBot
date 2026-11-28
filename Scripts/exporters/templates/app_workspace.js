@@ -71,6 +71,7 @@
         pastReleaseValMode: pastReleaseValMode || "release",
         simAnnualBurn: Math.round((simAnnualBurn != null && Number.isFinite(Number(simAnnualBurn))) ? Math.max(0, Number(simAnnualBurn)) : RETIREMENT_ANNUAL_BURN),
         simInflationPct: roundSnapNum(simInflationPct, 2),
+        simHoldingsMultiplier: roundSnapNum(simHoldingsMultiplier, 2),
         simOptimismMultiplier: roundSnapNum(simOptimismMultiplier, 2),
         simIncludeUnvested: Boolean(simIncludeUnvested),
         simIncludeSSN: Boolean(simIncludeSSN),
@@ -334,6 +335,9 @@
         simScheduledWithdrawals = simScheduledActions;
         selectedSimWithdrawalIdx = simScheduledActions.length > 0 ? 0 : -1;
         simHypotheticalAssets = normalizeHypotheticalAssets(snap.simHypotheticalAssets || []);
+        simHoldingsMultiplier = (snap.simHoldingsMultiplier != null && typeof snap.simHoldingsMultiplier !== "boolean" && Number.isFinite(Number(snap.simHoldingsMultiplier)))
+          ? Math.max(0.0, Math.min(5.0, Math.round(Number(snap.simHoldingsMultiplier) * 100) / 100))
+          : 1.0;
         SIM_ASSETS = materializeSimAssets();
 
         // 3. Screen 1 & 2 valuation settings
@@ -394,6 +398,7 @@
         simInflationPct = Math.max(0, Math.min(6, Math.round((Number(snap.simInflationPct ?? RETIREMENT_INFLATION_REF)) * 10) / 10));
         syncSimInflationControls();
 
+        if (typeof updateSimHoldingsScaleDOM === "function") updateSimHoldingsScaleDOM();
         simOptimismMultiplier = snap.simOptimismMultiplier != null ? Math.max(-2.0, Math.min(2.0, Number(snap.simOptimismMultiplier))) : 1.0;
         if (typeof updateSimOptimismDOM === "function") updateSimOptimismDOM();
 
@@ -2143,6 +2148,7 @@
                 <table>
                   <tbody>
                     <tr><td class="muted">Active Prediction Lens</td><td class="num mono">${escHtml(formatModelLensLabel(s.simActiveModel || "single_path"))}</td></tr>
+                    <tr><td class="muted">Today's Holdings / Growth Scale</td><td class="num mono">${Number(s.simHoldingsMultiplier ?? 1.0).toFixed(2)}&times; / ${Number(s.simOptimismMultiplier ?? 1.0).toFixed(2)}&times;</td></tr>
                     <tr><td class="muted">Annual Retirement Burn (Today's $)</td><td class="num mono">${fmtUSD((s.simAnnualBurn != null && Number.isFinite(Number(s.simAnnualBurn))) ? Math.max(0, Number(s.simAnnualBurn)) : RETIREMENT_ANNUAL_BURN)} / yr</td></tr>
                     <tr><td class="muted">Annual Inflation / SSN COLA</td><td class="num mono">${Number(s.simInflationPct ?? RETIREMENT_INFLATION_REF).toFixed(1)}% / ${Number(s.ssnColaPct ?? 2.8).toFixed(1)}%</td></tr>
                     ${retAgeRowHtml}
@@ -2482,7 +2488,9 @@
       }
       const acts = Array.isArray(s.simScheduledActions) ? s.simScheduledActions : (s.simScheduledWithdrawals || []);
       const hyps = Array.isArray(s.simHypotheticalAssets) ? s.simHypotheticalAssets : [];
+      const hScale = (s.simHoldingsMultiplier != null && Number.isFinite(Number(s.simHoldingsMultiplier))) ? Number(s.simHoldingsMultiplier) : 1.0;
       const suffix = [
+        Math.abs(hScale - 1.0) >= 0.005 ? `Holdings ${hScale.toFixed(2)}×` : "",
         hyps.length > 0 ? `${hyps.length} Hyp` : "",
         acts.length > 0 ? `${acts.length} Action${acts.length === 1 ? "" : "s"}` : "",
       ].filter(Boolean).join(" \u2022 ");
@@ -9831,6 +9839,7 @@
     syncSimBurnControls();
     onSimInflationInput(simInflationPct);
     if (typeof syncSimRetirementAgeControls === "function") syncSimRetirementAgeControls();
+    if (typeof updateSimHoldingsScaleDOM === "function") updateSimHoldingsScaleDOM();
     if (typeof updateSimOptimismDOM === "function") updateSimOptimismDOM();
     bindChartInteractions();
     bindUITooltips();

@@ -247,10 +247,11 @@ def test_advisor_jobs__scale_demo_text_isolate_demo_state_and_disambiguate_propo
     assert "$50,000" in scaled_ev["proposal_label"]
     assert "$100,000" in scaled_ev["last_step"]
 
-    # DA4-08b: use_ref_rates resets holdingHalfLives and simOptimismMultiplier
+    # DA4-08b: use_ref_rates resets holdingHalfLives, simHoldingsMultiplier, and simOptimismMultiplier
     ui_res = tools.tool_control_live_ui(use_ref_rates=True)
     patch = ui_res["queued_command"]["settings_patch"]
     assert patch["holdingHalfLives"] == {}
+    assert patch["simHoldingsMultiplier"] == 1.0
     assert patch["simOptimismMultiplier"] == 1.0
 
     # DA4-11: author preservation, duplicate scenario disambiguation, and upvote target validation

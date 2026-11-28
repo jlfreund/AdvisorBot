@@ -349,6 +349,7 @@ def build_settings_schema() -> dict[str, dict[str, float]]:
     claim_keys, _, _, _ = _load_project_defaults()
     schema: dict[str, dict[str, float]] = {
         "holdingGrowthPct": {"min": -20.0, "max": 25.0, "step": 0.1},
+        "simHoldingsMultiplier": {"min": 0.0, "max": 5.0, "step": 0.05},
         "simOptimismMultiplier": {"min": -2.0, "max": 2.0, "step": 0.05},
         "simAnnualBurn": {"min": 0.0, "max": 1_000_000.0, "step": 1000.0},
         "simInflationPct": {"min": 0.0, "max": 6.0, "step": 0.1},
@@ -395,6 +396,7 @@ def default_settings_snapshot(cfg: dict[str, Any] | None = None) -> dict[str, An
         "pastReleaseValMode": "release",
         "simAnnualBurn": ref_burn,
         "simInflationPct": inf_ref,
+        "simHoldingsMultiplier": 1.0,
         "simOptimismMultiplier": 1.0,
         "simIncludeUnvested": True,
         "simIncludeSSN": True,
@@ -630,6 +632,15 @@ def canonicalize_model_settings(
     for k in passthrough_keys:
         if k in src and src[k] is not None:
             base[k] = src[k]
+
+    raw_hm = src.get("simHoldingsMultiplier")
+    if raw_hm is not None and not isinstance(raw_hm, bool):
+        try:
+            hm_f = float(raw_hm)
+            if math.isfinite(hm_f):
+                base["simHoldingsMultiplier"] = round(max(0.0, min(5.0, hm_f)), 2)
+        except (TypeError, ValueError):
+            pass
 
     if str(base.get("simActiveModel") or "") not in VALID_ACTIVE_MODELS:
         base["simActiveModel"] = "single_path"

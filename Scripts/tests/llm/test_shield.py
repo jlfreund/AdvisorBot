@@ -612,6 +612,7 @@ def test_tool_declarations_document_simulation_and_live_ui_controls():
     ov_desc = run_props["overrides"]["description"]
     for tok in (
         "simStressScenario",
+        "simHoldingsMultiplier",
         "simOptimismMultiplier",
         "holdingHalfLives",
         "mcReturnModel",

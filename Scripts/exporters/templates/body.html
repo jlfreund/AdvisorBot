@@ -2159,12 +2159,31 @@
                 </button>
                 <span class="mdl-in-lbl" style="margin:0;cursor:pointer;" onclick="toggleSimOverridesDrawer()"><span class="mdl-in-glyph">&#9670;</span> <span id="sim-overrides-header-label">Overrides:</span></span>
                 <span style="color:#334155;margin:0 2px;">|</span>
-                <div class="sim-model-summary-subtext" id="sim-overrides-summary-subtext" onclick="toggleSimOverridesDrawer()" title="Click expansion arrow or summary to adjust Retirement Age, Projected Growth Multiplier, Monthly Spending, and Inflation overrides"></div>
+                <div class="sim-model-summary-subtext" id="sim-overrides-summary-subtext" onclick="toggleSimOverridesDrawer()" title="Click expansion arrow or summary to adjust Retirement Age, Today's Holdings Scale, Projected Growth Multiplier, Monthly Spending, and Inflation overrides"></div>
               </div>
 
               <div class="sim-config-body" id="sim-overrides-body" style="display:none;flex-direction:column;gap:8px;">
                 <!-- Per-Scenario Retirement Age Override Sliders (rendered dynamically when 1+ adult investors are working or overridden) -->
                 <div id="sim-retirement-age-sliders-wrap" style="display:none;flex-direction:column;gap:8px;width:100%;"></div>
+
+                <!-- Purple Today's Holdings Scale (Scales starting vested holding balances [0.0..5.0]) -->
+                <div class="growth-slider-box mdl-in-box" id="sim-holdings-scale-slider-box" style="display:flex;flex-direction:column;align-items:stretch;gap:4px;box-sizing:border-box;width:100%;margin:0;padding:8px 14px;">
+                  <div style="display:flex;align-items:center;justify-content:flex-start;gap:12px;width:100%;flex-wrap:wrap;">
+                    <span class="mdl-in-lbl" style="margin:0;white-space:nowrap;">
+                      <span class="mdl-in-glyph">&#9670;</span> Today&#39;s Holdings Scale:
+                    </span>
+                    <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1 1 360px;max-width:520px;">
+                      <button type="button" class="cap-btn mono active" id="sim-holdings-scale-ref-btn" data-sim-holdings-reset="1" title="Reset starting holdings scale to reference (1.0x)">Ref: 1.0</button>
+                      <span class="mono muted" style="font-size:11px;flex-shrink:0;">0.0</span>
+                      <input type="range" id="sim-holdings-scale-slider" min="0.0" max="5.0" step="0.05" value="1.0" style="flex:1 1 160px;min-width:110px;cursor:pointer;" />
+                      <span class="mono muted" style="font-size:11px;flex-shrink:0;">5.0</span>
+                      <button type="button" class="mdl-in-pill mono" id="sim-holdings-scale-pill" data-sim-holdings-reset="1" style="cursor:pointer;min-width:128px;text-align:center;white-space:nowrap;flex-shrink:0;" title="Click to reset starting holdings scale to reference (1.0x)">1.00&times;</button>
+                    </div>
+                  </div>
+                  <div class="muted" id="sim-holdings-scale-subtext" style="font-size:11.8px;color:#94a3b8;line-height:1.35;margin-top:2px;">
+                    Scales today&#39;s vested holdings at simulation start (1.00&times; baseline; budget, growth projections, SSN &amp; retirement contributions unchanged).
+                  </div>
+                </div>
 
                 <!-- Purple Projected Growth Multiplier (Multiplier for all projected growth settings) -->
                 <div class="growth-slider-box mdl-in-box" id="sim-optimism-slider-box" style="display:flex;flex-direction:column;align-items:stretch;gap:4px;box-sizing:border-box;width:100%;margin:0;padding:8px 14px;">

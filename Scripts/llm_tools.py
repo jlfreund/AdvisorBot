@@ -1209,6 +1209,7 @@ def tool_control_live_ui(
             hf_ref[fk] = entry_ref
         patch["holdingForecasts"] = hf_ref
         patch["holdingHalfLives"] = {}
+        patch["simHoldingsMultiplier"] = 1.0
         patch["simOptimismMultiplier"] = 1.0
         patch["simAnnualBurn"] = refs["burn_ref_usd"]
         patch["simInflationPct"] = refs["inflation_ref_pct"]
@@ -1323,7 +1324,7 @@ GEMINI_TOOL_DECLARATIONS = [
         "description": (
             "Evaluates the 40-year monthly Retirement Simulator (and 100-year solvency check) honoring `simActiveModel` "
             "(`single_path`, `stress`, `range`, or `historical`), Market Correction (`simStressScenario`), multi-tier "
-            "`holdingForecasts` & `holdingHalfLives`, `simOptimismMultiplier`, liquidation order (`simOrderPreset`, "
+            "`holdingForecasts` & `holdingHalfLives`, `simHoldingsMultiplier`, `simOptimismMultiplier`, liquidation order (`simOrderPreset`, "
             "`simAssetOrder`, `simBearShield`), `simScheduledActions`, and `$0`-start `simHypotheticalAssets`."
         ),
         "parameters": {
@@ -1344,6 +1345,7 @@ GEMINI_TOOL_DECLARATIONS = [
                         "simActiveModel ('single_path'|'stress'|'range'|'historical'), "
                         "simStressScenario ('none'|'gfc2008'|'dotcom2000'|'covid2020'|'rates2022'|'custom'), "
                         "simCustomShockPct, simCustomDownMonths, simCustomBroadBounceMonths, simCustomStockBounceMonths, "
+                        "simHoldingsMultiplier (starting vested holdings scale [0.0..5.0], default 1.0), "
                         "simOptimismMultiplier (growth multiplier, default 1.0), "
                         "holdingForecasts ({forecast_key: {growth_pct, risk_class, vol_pct, fee_pct}}), "
                         "holdingHalfLives ({forecast_key: years}), "
@@ -1452,7 +1454,7 @@ GEMINI_TOOL_DECLARATIONS = [
                 "name": {"type": "STRING", "description": "Scenario friendly display name."},
                 "base_save": {"type": "STRING", "description": "Optional existing Scenario ID or name to branch from."},
                 "use_ref_rates": {"type": "BOOLEAN", "description": "If True, populates Reference (`Ref:`) rates."},
-                "overrides": {"type": "OBJECT", "description": "Settings overrides matching holdings__run_simulation.overrides (holdingForecasts with vol_pct/fee_pct, holdingHalfLives, simActiveModel, simStressScenario, simOptimismMultiplier, MC/cohort params, simOrderPreset, simAssetOrder, simBearShield, simMarriedFilingJointly, simMinTaxBracketFloor, simInvestor1RetirementAge, simInvestor2RetirementAge, SSN claim ages, simScheduledActions, simHypotheticalAssets)."},
+                "overrides": {"type": "OBJECT", "description": "Settings overrides matching holdings__run_simulation.overrides (holdingForecasts with vol_pct/fee_pct, holdingHalfLives, simActiveModel, simStressScenario, simHoldingsMultiplier, simOptimismMultiplier, MC/cohort params, simOrderPreset, simAssetOrder, simBearShield, simMarriedFilingJointly, simMinTaxBracketFloor, simInvestor1RetirementAge, simInvestor2RetirementAge, SSN claim ages, simScheduledActions, simHypotheticalAssets)."},
                 "notes_md": {"type": "STRING", "description": "Structured Markdown thesis/notes stored on the Scenario."},
                 "author": {"type": "OBJECT", "description": "Author metadata ({type: 'ai_advisor'|'human', model: '...', prompt_type: '...'})."},
                 "model_name": {"type": "STRING", "description": "LLM model identifier signing an `action='upvote'` concurrence."},
@@ -1472,7 +1474,7 @@ GEMINI_TOOL_DECLARATIONS = [
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "settings_patch": {"type": "OBJECT", "description": "Settings to update live in the browser (same keys as holdings__run_simulation.overrides: holdingForecasts, holdingHalfLives, simActiveModel, simStressScenario, simCustomShockPct, simOptimismMultiplier, simAnnualBurn, simInflationPct, taxMode, simIncludeUnvested, simIncludeSSN, claim-age keys, simBearShield, simOrderPreset, simAssetOrder, mcReturnModel, mcSimulations, cohortCenterMode, cohortStartFrom, simScheduledActions, simHypotheticalAssets)."},
+                "settings_patch": {"type": "OBJECT", "description": "Settings to update live in the browser (same keys as holdings__run_simulation.overrides: holdingForecasts, holdingHalfLives, simActiveModel, simStressScenario, simCustomShockPct, simHoldingsMultiplier, simOptimismMultiplier, simAnnualBurn, simInflationPct, taxMode, simIncludeUnvested, simIncludeSSN, claim-age keys, simBearShield, simOrderPreset, simAssetOrder, mcReturnModel, mcSimulations, cohortCenterMode, cohortStartFrom, simScheduledActions, simHypotheticalAssets)."},
                 "view_patch": {"type": "OBJECT", "description": "View toggles: simDollarMode ('real'|'nominal'), simScaleMode ('auto'|'log'|'linear'), simActiveModel ('single_path'|'stress'|'range'|'historical'), simPreset, and stackMode."},
                 "switch_screen": {"type": "STRING", "description": "'models', 'portfolio', 'primary', 'retirement', or 'income'."},
                 "refresh_action": {"type": "STRING", "description": "'primary_quote' or 'reload_page'."},
@@ -2582,7 +2584,7 @@ def _build_api_system_prompt(ui_summary: str, *, shield_active: bool = False, tr
         "`growth_evidence` and forecast/half-life keys), `ssn_model` (per-investor PIA, FRA, `claim_setting_key`), "
         "`unvested_grants` (grants and upcoming vesting tranches), and existing Scenarios (`notes_md`, `kpi_summary`), "
         "run tax-aware 40-year simulations tuning Market Correction (`simStressScenario`), Simulation mode "
-        "(`simActiveModel`, Monte Carlo & Historical cohort params), `simOptimismMultiplier`, `holdingHalfLives`, "
+        "(`simActiveModel`, Monte Carlo & Historical cohort params), `simHoldingsMultiplier`, `simOptimismMultiplier`, `holdingHalfLives`, "
         "liquidation priority (`simOrderPreset`, `simAssetOrder`, `simBearShield`, `reoptimize_order`), "
         "`simHypotheticalAssets`, and `simScheduledActions`, and explain the results. Only save or upvote a Scenario "
         "when the user chooses that action.\n"

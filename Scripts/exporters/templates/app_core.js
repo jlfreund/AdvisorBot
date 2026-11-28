@@ -1250,6 +1250,7 @@
     // Common controls (growth sliders, burn, window, SSN, withdrawals, order) are shared across all
     // tabs and stored ONCE in the save; only these model-specific inputs are per-tab extras.
     let simActiveModel = "single_path"; // 'single_path' | 'stress' | 'range'
+    let simHoldingsMultiplier = 1.0;    // Today's Holdings Scale [0.0..5.0] (Ref: 1.0), scales starting vested balances
     let simOptimismMultiplier = 1.0;    // Optimism Slider [-2.0..2.0] (Ref: 1.0), multiplier for all proj growth settings
     const STRESS_NO_BOUNCE_MONTHS = 75;
     function formatStressMonths(m, isBounce = false) {

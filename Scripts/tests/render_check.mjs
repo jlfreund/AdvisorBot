@@ -629,6 +629,45 @@ if (
   errors.push('progressive-sim-anim failed check: ' + JSON.stringify({ progAnimCheck, pillStoppedAfterDone, lastPoll }));
 }
 
+// Verify Today's Holdings Scale [0.0..5.0] slider + Ref: 1.0 button + progressive MC restart
+const holdingsScaleCheck = await page.evaluate(() => {
+  const sl = document.getElementById('sim-holdings-scale-slider');
+  const refBtn = document.getElementById('sim-holdings-scale-ref-btn');
+  const pill = document.getElementById('sim-holdings-scale-pill');
+  if (!sl || !refBtn || !pill) return { missing: true };
+  const baseBar0 = SIM_BARS[0] ? SIM_BARS[0].totalVal : 0;
+  const refLabelOk = refBtn.textContent.trim() === 'Ref: 1.0' && refBtn.classList.contains('active');
+
+  sl.value = '0.10';
+  sl.dispatchEvent(new Event('input', { bubbles: true }));
+  const bar0AtTenth = SIM_BARS[0] ? SIM_BARS[0].totalVal : -1;
+  const scaledOk = baseBar0 > 0 ? Math.abs(bar0AtTenth - baseBar0 * 0.10) < 5.0 : bar0AtTenth === 0;
+  const refInactiveOnSlide = !refBtn.classList.contains('active');
+  const pillAnimOnSlide = pill.classList.contains('sim-computing');
+
+  refBtn.click();
+  const bar0Reset = SIM_BARS[0] ? SIM_BARS[0].totalVal : -1;
+  const resetOk = Math.abs(bar0Reset - baseBar0) < 0.05 && refBtn.classList.contains('active') && Math.abs(parseFloat(sl.value) - 1.0) < 0.001;
+  const refBtnAnimOnClick = refBtn.classList.contains('sim-computing');
+  return { missing: false, refLabelOk, scaledOk, refInactiveOnSlide, pillAnimOnSlide, resetOk, refBtnAnimOnClick };
+});
+for (let w = 0; w < 80; w++) {
+  await page.waitForTimeout(100);
+  const settled = await page.evaluate(() => !document.querySelector('.sim-computing'));
+  if (settled) break;
+}
+if (
+  holdingsScaleCheck.missing ||
+  !holdingsScaleCheck.refLabelOk ||
+  !holdingsScaleCheck.scaledOk ||
+  !holdingsScaleCheck.refInactiveOnSlide ||
+  !holdingsScaleCheck.pillAnimOnSlide ||
+  !holdingsScaleCheck.resetOk ||
+  !holdingsScaleCheck.refBtnAnimOnClick
+) {
+  errors.push('holdings-scale-slider failed check: ' + JSON.stringify(holdingsScaleCheck));
+}
+
 // 4. Test Right AI Advisor Drawer + Project Settings Tab 5 (Advisor Prompts)
 await page.evaluate(() => toggleAiChatPane(true));
 await page.waitForTimeout(300);
