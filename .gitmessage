@@ -19,8 +19,13 @@
 # - Low:    Minor polish, documentation update, or non-blocking improvement
 
 (C) Description:
-# Summarize what changed and why. Reference affected modules, design choices,
-# edge cases, and related issue or PR numbers.
+# Start with a high-level English narrative of the motivation before listing code changes:
+# - Bug fixes: Describe the failing user scenario, what went wrong from the user's point of
+#   view (symptoms, errors, broken workflow), and the root cause.
+# - Features/enhancements: Describe the user problem or gap being solved and the new user
+#   experience or workflow enabled.
+# Then concisely summarize the key architectural/code changes, design choices, edge cases,
+# affected modules, and related issue or PR numbers (avoid a purely mechanical per-file list).
 
 (D) Privacy and Security Implications:
 # Note any impact on Privacy Shield (Modes A/B/C), Demo Mode scaling/aliasing,

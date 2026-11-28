@@ -31,7 +31,7 @@ Every commit message starts with a concise imperative subject line (≤ 72 chara
    - `High`: Security or privacy regression, data loss, crash, or incorrect core financial/tax calculation.
    - `Medium`: Partial feature breakage, degraded UX, or notable performance impact.
    - `Low`: Minor polish, documentation update, or non-blocking improvement.
-3. **`(C) Description:`** — Explain what changed and why, noting affected modules, parity considerations, or related issues/PRs.
+3. **`(C) Description:`** — Start with a high-level English narrative of the motivation from the user's point of view (for bugs: the failing use case, visible symptoms/errors, and root cause; for features: the user problem and new workflow/experience enabled), then briefly summarize the key code changes, design choices, and related issues/PRs.
 4. **`(D) Privacy and Security Implications:`** — Describe any impact on Privacy Shield (Modes A/B/C), Demo Mode, session/host authentication, `0600` file permissions, PII/wire-leak checks, or LLM/MCP boundaries (write `None` with a brief rationale if none apply).
 5. **`(E) Testing notes:`** — Record the exact test commands run and their outcomes (e.g., `make test`, `make test-security`, `make fixtures-check`, or Playwright/UI checks against fixture roots).
 
@@ -45,9 +45,11 @@ Enforce Demo Mode read-only guard on scenario upvote route
 (B) Severity: High
 
 (C) Description:
-Require Demo Mode guard checks on the scenario upvote handler in
-Scripts/advisorbot_server.py so read-only demo sessions cannot mutate
-saved scenario notes.
+When Demo Mode was active, opening the Scenarios tab and clicking Upvote
+allowed unauthenticated or demo viewers to mutate saved notes_md files on
+disk instead of keeping the preview read-only. Require the Demo Mode write
+guard on the scenario upvote route in Scripts/advisorbot_server.py so
+read-only demo sessions reject mutations while normal sessions are unaffected.
 
 (D) Privacy and Security Implications:
 Prevents unauthorized state mutation while Demo Mode is active; verified
