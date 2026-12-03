@@ -657,6 +657,91 @@ console.log(JSON.stringify({
             det = run_simulation(payload, build_effective_settings(payload, {"simAnnualBurn": 0.0}))
             self.assertAlmostEqual(det["bars"][0]["totalVal"], expected_vested, places=2)
 
+    def test_inter_statement_gap_tranches_preserved_between_last_release_and_today(self) -> None:
+        """Scheduled tranches in `(last_hist_vest_iso, today_iso]` appear on the vesting chart and avoid double-counting."""
+        today = date(2026, 12, 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "gap_grants.sqlite"
+            cfg = default_config()
+            cfg["primary_equity_symbol"] = "ACME"
+            with PortfolioDB(db_path) as db:
+                _seed_minimal_portfolio(db)
+                db.upsert_account("ACCT_SP", "Stock Plan", "Morgan Stanley", "STOCK_PLAN", "TAXABLE", 10)
+                db.upsert_security(
+                    security_id="TICKER:ACME",
+                    symbol_or_code="ACME",
+                    canonical_name="Acme Corp.",
+                    asset_class="EQUITY",
+                    risk_class="single_stock",
+                    stack_bucket="goog",
+                    is_scrapeable=True,
+                    quote_symbol="ACME",
+                    valuation_model="LIVE_PRICE",
+                )
+                db.conn.execute(
+                    """
+                    INSERT OR REPLACE INTO position_snapshots
+                        (account_id, security_id, as_of_date, quantity, stmt_price, stmt_market_value, cost_basis, yield_pct, details_json, source_hash)
+                    VALUES ('ACCT_SP', 'TICKER:ACME', '2026-09-30', 50.0, 200.0, 10000.0, 8000.0, 0.0, '{}', 'seed_sp')
+                    """
+                )
+                db.conn.execute(
+                    """
+                    INSERT OR REPLACE INTO market_prices (quote_symbol, price_date, close_price, adj_close, fetched_at_iso)
+                    VALUES ('ACME', '2026-12-01', 210.0, 210.0, '2026-12-02T00:00:00Z')
+                    """
+                )
+                ingest_grant_payload_dict(
+                    db,
+                    cfg,
+                    {
+                        "institution": "Morgan Stanley",
+                        "account_id": "ACCT_SP",
+                        "symbol": "ACME",
+                        "company_name": "Acme Corp.",
+                        "award_type": "GSU",
+                        "report_date": "2026-11-09",
+                        "releases_history": [
+                            {"order_number": "R1", "grant_id": "G1", "vest_date": "2026-10-25", "release_price": 200.0, "gross_shares": 100.0, "net_shares": 50.0},
+                        ],
+                        "unvested_tranches": [
+                            {"grant_id": "G1", "grant_date": "2025-03-01", "vest_date": "2026-10-25", "total_qty": 100.0, "orig_qty": 100.0},
+                            {"grant_id": "G1", "grant_date": "2025-03-01", "vest_date": "2026-11-25", "total_qty": 100.0, "orig_qty": 100.0},
+                            {"grant_id": "G1", "grant_date": "2025-03-01", "vest_date": "2026-12-25", "total_qty": 100.0, "orig_qty": 100.0},
+                        ],
+                    },
+                )
+                build_and_store_timeline(db, cfg, start_date=date(2026, 10, 1), today_date=today, forecast_end_date=today + timedelta(days=30))
+                payload = build_report_payload(db, cfg, today)
+
+            sg = payload["stock_grants"]["by_symbol"]["ACME"]
+            bars = {b["iso"]: b for b in sg["release_bars"]}
+            self.assertEqual([b["iso"] for b in sg["release_bars"]], ["2026-10-25", "2026-11-25", "2026-12-25"])
+            self.assertEqual(bars["2026-10-25"]["kind"], "OBSERVED")
+            self.assertEqual(bars["2026-11-25"]["kind"], "ESTIMATED")
+            self.assertTrue(bars["2026-11-25"].get("pendingStatement"))
+            self.assertEqual(bars["2026-12-25"]["kind"], "ESTIMATED")
+            self.assertFalse(bars["2026-12-25"].get("pendingStatement"))
+            self.assertEqual(sg["by_year"][0]["tranches"], 3)
+            unv_bkt = next(a for a in payload["retirement_sim_assets"] if a["id"] == "future_unvested_acme")
+            self.assertEqual([t["vest_date"] for t in unv_bkt["tranches"]], ["2026-11-25", "2026-12-25"])
+
+            # Once Stock Plan snapshot advances past 2026-11-25, simulator avoids double-counting 2026-11-25 while chart still displays it.
+            with PortfolioDB(db_path) as db2:
+                db2.conn.execute(
+                    """
+                    INSERT OR REPLACE INTO position_snapshots
+                        (account_id, security_id, as_of_date, quantity, stmt_price, stmt_market_value, cost_basis, yield_pct, details_json, source_hash)
+                    VALUES ('ACCT_SP', 'TICKER:ACME', '2026-11-30', 100.0, 210.0, 21000.0, 18500.0, 0.0, '{}', 'seed_sp2')
+                    """
+                )
+                db2.conn.commit()
+                payload2 = build_report_payload(db2, cfg, today)
+            sg2 = payload2["stock_grants"]["by_symbol"]["ACME"]
+            self.assertEqual([b["iso"] for b in sg2["release_bars"]], ["2026-10-25", "2026-11-25", "2026-12-25"])
+            unv_bkt2 = next(a for a in payload2["retirement_sim_assets"] if a["id"] == "future_unvested_acme")
+            self.assertEqual([t["vest_date"] for t in unv_bkt2["tranches"]], ["2026-12-25"])
+
 
 if __name__ == "__main__":
     unittest.main()

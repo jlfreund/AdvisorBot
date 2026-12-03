@@ -3313,8 +3313,9 @@
       const totNetVal = relBarTotalNetVal(b);
       const totGrossVal = relBarTotalGrossVal(b);
       const isEst = b.kind === "ESTIMATED";
+      const isPendingStmt = isEst && (Boolean(b.pendingStatement) || (b.iso && TODAY_ISO && b.iso <= TODAY_ISO));
       const badgeCls = isEst ? "pill-green" : "pill-blue";
-      const badgeTxt = isEst ? "ESTIMATED" : "OBSERVED";
+      const badgeTxt = isPendingStmt ? "PENDING RELEASE STMT" : (isEst ? "ESTIMATED" : "OBSERVED");
 
       const curSymPx = activeGrantLivePrice();
       let pxLine = "";

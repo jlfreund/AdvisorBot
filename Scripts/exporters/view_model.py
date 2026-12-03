@@ -2704,7 +2704,13 @@ def _build_retirement_sim_assets(
     for ug_idx, ug in enumerate(unvested_entries):
         ug_sym = str(ug.get("symbol") or primary_sym).upper()
         ug_px = float(ug.get("live_price") or (goog_live if ug_sym == primary_sym else 0.0))
-        fut_bars = [b for b in ug.get("release_bars", []) if b.get("kind") != "OBSERVED"]
+        ug_acct = str(ug.get("account_id") or (stock_plan_acct_id if ug_sym == primary_sym else "") or "").strip()
+        ug_snaps = (state.get("snapshots_by_pair") or {}).get((ug_acct, f"TICKER:{ug_sym}"), []) if ug_acct else []
+        plan_stmt_asof = str(ug_snaps[-1].get("as_of_date") or "") if ug_snaps else ""
+        fut_bars = [
+            b for b in ug.get("release_bars", [])
+            if b.get("kind") != "OBSERVED" and (not plan_stmt_asof or str(b.get("iso") or "") > plan_stmt_asof)
+        ]
         if not fut_bars:
             continue
         fut_tranches: list[dict[str, Any]] = []
@@ -2730,7 +2736,6 @@ def _build_retirement_sim_assets(
         fut_val = round(fut_net_sh * ug_px, 2)
         fut_first_iso = fut_tranches[0]["vest_date"]
         fut_last_iso = fut_tranches[-1]["vest_date"]
-        ug_acct = str(ug.get("account_id") or (stock_plan_acct_id if ug_sym == primary_sym else "") or "").strip()
         ug_inst = str(ug.get("institution") or (accounts_db.get(ug_acct) or {}).get("institution") or "Stock Plan").strip()
         ug_acct_lbl = _friendly_account_label(ug_acct, accounts_db, cfg) if ug_acct else ug_inst
         bucket_id = "future_unvested_goog" if ug_sym == "GOOG" else f"future_unvested_{ug_sym.lower()}"
@@ -3567,7 +3572,19 @@ def _build_single_symbol_grant_analytics(
         t for t in state.get("gsu_tranches", [])
         if (t.get("symbol") or sym_up).strip().upper() == sym_up
     ]
-    future_tranches = [t for t in all_sym_tranches if t["vest_date"] > today_iso]
+    hist_dates = {str(r["vest_date"]) for r in hist_releases}
+    last_hist_vest_iso = max(hist_dates, default="")
+    # Preserve scheduled tranches in `(last_hist_vest_iso, today_iso]` when no release statement has
+    # been ingested past that vest date yet, so passed vest bars do not disappear between statements.
+    future_tranches = [
+        t for t in all_sym_tranches
+        if t["vest_date"] > today_iso
+        or (
+            t["vest_date"] <= today_iso
+            and t["vest_date"] not in hist_dates
+            and (not last_hist_vest_iso or t["vest_date"] > last_hist_vest_iso)
+        )
+    ]
 
     company_name = next(
         (str(t.get("company_name") or "").strip() for t in all_sym_tranches if (t.get("company_name") or "").strip()),
@@ -3811,6 +3828,7 @@ def _build_single_symbol_grant_analytics(
                 "monthLbl": dt.strftime("%b '%y"),
                 "yearLbl": str(dt.year),
                 "kind": "ESTIMATED",
+                "pendingStatement": bool(vdt <= today_iso),
                 "releasePrice": round(live_price, 2),
                 "trancheCount": 0,
                 "totGrossShares": 0.0,
