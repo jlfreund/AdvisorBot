@@ -3392,7 +3392,10 @@
       if (yrSubEl) {
         const obsSpan = obsBars.length ? `${obsBars[0].monthLbl}–${obsBars[obsBars.length - 1].monthLbl}` : "none";
         const estSpan = estBars.length ? `${estBars[0].monthLbl}–${estBars[estBars.length - 1].monthLbl}` : "none";
-        yrSubEl.textContent = `Observed releases (${obsSpan}) + scheduled unvested tranches (${estSpan})`;
+        const pastBasis = pastReleaseValMode === "today" ? "today's quote" : "release-date FMV";
+        const retPctTxt = `${((Number(NET_RATE) || 0) * 100).toFixed(1)}%`;
+        yrSubEl.textContent =
+          `Observed (${obsSpan}) valued at ${pastBasis}; scheduled (${estSpan}) at today's quote (${retPctTxt} net retention).`;
       }
       const grTitleEl = document.getElementById("gstock-grant-title");
       if (grTitleEl) grTitleEl.textContent = `${compFull} ${awardTp} Grants`;
@@ -3428,7 +3431,7 @@
         dynByYear[y].netVal += relBarTotalNetVal(b);
       });
 
-      let sumTr = 0, sumGrossSh = 0, sumNetSh = 0, sumGrossVal = 0, sumNetVal = 0;
+      const fmtSh3 = v => Number(v || 0).toLocaleString("en-US", { minimumFractionDigits: 3, maximumFractionDigits: 3 });
 
       document.getElementById("gsu-year-tbody").innerHTML = yrRows.map(y => {
         const pillCls = y.status === "SCHEDULED" ? "pill-green" : (y.status === "CURRENT_SPLIT" ? "pill-blue" : "pill-cyan");
@@ -3437,30 +3440,54 @@
         const gVal = dynByYear[y.year] ? dynByYear[y.year].grossVal : y.gross_val;
         const nVal = dynByYear[y.year] ? dynByYear[y.year].netVal : y.net_val;
 
-        sumTr += y.tranches;
-        sumGrossSh += y.shares;
-        sumNetSh += y.net_shares;
-        sumGrossVal += gVal;
-        sumNetVal += nVal;
-
         return `<tr style="cursor:pointer;" title="Click to zoom Releases graph to ${escHtml(y.year)}" data-sa-action="jump-rel-year" data-sa-year="${escHtml(y.year)}">
           <td><div class="mono"><strong>${escHtml(y.year)}</strong>${badgeHtml}</div>${subHtml}</td>
           <td class="num mono">${y.tranches}</td>
-          <td class="num mono">${y.shares.toLocaleString("en-US", { minimumFractionDigits: 3, maximumFractionDigits: 3 })}</td>
-          <td class="num mono">${y.net_shares.toLocaleString("en-US", { minimumFractionDigits: 3, maximumFractionDigits: 3 })}</td>
+          <td class="num mono">${fmtSh3(y.shares)}</td>
+          <td class="num mono">${fmtSh3(y.net_shares)}</td>
           <td class="num mono">${fmtUSD0(gVal)}</td>
           <td class="num mono pos"><strong>${fmtUSD0(nVal)}</strong></td>
         </tr>`;
       }).join("");
 
-      document.getElementById("gsu-year-tfoot").innerHTML = `<tr>
-        <td>Total (${escHtml(yrRangeTxt)})</td>
-        <td class="num mono">${sumTr}</td>
-        <td class="num mono">${sumGrossSh.toLocaleString("en-US", { minimumFractionDigits: 3, maximumFractionDigits: 3 })}</td>
-        <td class="num mono">${sumNetSh.toLocaleString("en-US", { minimumFractionDigits: 3, maximumFractionDigits: 3 })}</td>
-        <td class="num mono">${fmtUSD0(sumGrossVal)}</td>
-        <td class="num mono pos">${fmtUSD0(sumNetVal)}</td>
-      </tr>`;
+      const toDateTot = { tr: 0, gSh: 0, nSh: 0, gVal: 0, nVal: 0 };
+      const futTot = { tr: 0, gSh: 0, nSh: 0, gVal: 0, nVal: 0 };
+      REL_BARS.forEach(b => {
+        const dst = (b.iso && TODAY_ISO && b.iso <= TODAY_ISO) ? toDateTot : futTot;
+        dst.tr += Number(b.trancheCount || 0);
+        dst.gSh += Number(b.totGrossShares || 0);
+        dst.nSh += Number(b.totNetShares || 0);
+        dst.gVal += relBarTotalGrossVal(b);
+        dst.nVal += relBarTotalNetVal(b);
+      });
+      const grandTot = {
+        tr: toDateTot.tr + futTot.tr,
+        gSh: toDateTot.gSh + futTot.gSh,
+        nSh: toDateTot.nSh + futTot.nSh,
+        gVal: toDateTot.gVal + futTot.gVal,
+        nVal: toDateTot.nVal + futTot.nVal,
+      };
+      const subFootTd = "background:#111a2c;font-weight:600;border-top:1px solid rgba(51,65,85,0.65);";
+      const grandFootTd = "border-top:2px solid #475569;";
+      const hasToDate = toDateTot.tr > 0 || toDateTot.gSh > 0;
+      const hasFuture = futTot.tr > 0 || futTot.gSh > 0;
+      const footRows = (hasToDate && hasFuture)
+        ? [
+            ["Total (to date)", toDateTot, subFootTd],
+            ["Total (future releases)", futTot, subFootTd],
+            [`Grand Total (${yrRangeTxt})`, grandTot, grandFootTd],
+          ]
+        : [[`Grand Total (${yrRangeTxt})`, grandTot, grandFootTd]];
+
+      document.getElementById("gsu-year-tfoot").innerHTML = footRows.map(([lbl, tot, tdStyle]) => `
+        <tr>
+          <td style="${tdStyle}">${escHtml(lbl)}</td>
+          <td class="num mono" style="${tdStyle}">${tot.tr}</td>
+          <td class="num mono" style="${tdStyle}">${fmtSh3(tot.gSh)}</td>
+          <td class="num mono" style="${tdStyle}">${fmtSh3(tot.nSh)}</td>
+          <td class="num mono" style="${tdStyle}">${fmtUSD0(tot.gVal)}</td>
+          <td class="num mono pos" style="${tdStyle}">${fmtUSD0(tot.nVal)}</td>
+        </tr>`).join("");
 
       // Dynamically sum future projected values per active grant across estimated REL_BARS
       const dynFutGrant = {};
