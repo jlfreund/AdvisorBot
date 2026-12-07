@@ -118,17 +118,30 @@ FLAT_HALF_LIFE_YEARS = 31
 
 def invalidate_settings_cache() -> None:
     _defaults_for_file.cache_clear()
+    try:
+        SETTINGS_SCHEMA.clear()
+        SETTINGS_SCHEMA.update(build_settings_schema())
+    except Exception:
+        pass
 
 
 def _extract_project_defaults(cfg: dict[str, Any]) -> tuple[list[str], list[str], dict[str, int], dict[str, Any]]:
     claim_keys: list[str] = []
     claim_defaults: dict[str, int] = {}
-    for idx, inv in enumerate(cfg.get("investors") or []):
+    invs = cfg.get("investors") or []
+    if not invs and isinstance(cfg.get("family_members"), list):
+        ssn_fams = [m for m in cfg["family_members"] if isinstance(m, dict) and m.get("is_ssn_contributor")]
+        if ssn_fams:
+            invs = ssn_fams[:2]
+        else:
+            rmd_fams = [m for m in cfg["family_members"] if isinstance(m, dict) and (m.get("is_rmd_owner") or m.get("rmd_owner"))]
+            invs = (rmd_fams or [m for m in cfg["family_members"] if isinstance(m, dict)])[:1]
+    for idx, inv in enumerate(invs):
         name = str(inv.get("name") or f"Investor{idx + 1}").strip().title().replace(" ", "")
         ck = f"ssn{name}ClaimAge"
         claim_keys.append(ck)
         ssn_cfg = inv.get("ssn") or {}
-        claim_defaults[ck] = int(ssn_cfg.get("default_claim_age", 67))
+        claim_defaults[ck] = max(62, min(70, int(ssn_cfg.get("default_claim_age", 67))))
     if not claim_keys:
         claim_keys = ["ssnInvestor1ClaimAge", "ssnInvestor2ClaimAge"]
         claim_defaults = {"ssnInvestor1ClaimAge": 67, "ssnInvestor2ClaimAge": 67}
@@ -330,10 +343,18 @@ def resolve_holding_forecast(
                     vol_pct = max(0.0, min(150.0, float(vol_raw)))
                 except (TypeError, ValueError):
                     vol_pct = None
+            fee_raw = entry.get("fee_pct")
+            fee_pct = None
+            if fee_raw is not None and not isinstance(fee_raw, bool):
+                try:
+                    fee_pct = max(0.0, min(20.0, float(fee_raw)))
+                except (TypeError, ValueError):
+                    fee_pct = None
             return {
                 "growth_pct": gp,
                 "risk_class": rc,
                 "vol_pct": vol_pct,
+                "fee_pct": fee_pct,
                 "inherited_from": None if cand == key else cand,
                 "is_override": True,
                 "use_reference": use_ref,
@@ -342,6 +363,8 @@ def resolve_holding_forecast(
     return {
         "growth_pct": float(fallback_growth_pct),
         "risk_class": rc_fb,
+        "vol_pct": None,
+        "fee_pct": None,
         "inherited_from": None,
         "is_override": False,
         "use_reference": False,
@@ -358,9 +381,13 @@ def build_settings_schema() -> dict[str, dict[str, float]]:
         "simAnnualBurn": {"min": 0.0, "max": 1_000_000.0, "step": 1000.0},
         "simInflationPct": {"min": 0.0, "max": 6.0, "step": 0.1},
         "ssnColaPct": {"min": 0.0, "max": 6.0, "step": 0.1},
-        "mcSingleStockVolPct": {"min": 0.0, "max": 80.0, "step": 0.5},
-        "mcBroadEquityVolPct": {"min": 0.0, "max": 50.0, "step": 0.5},
-        "mcSingleStockCorr": {"min": -0.5, "max": 1.0, "step": 0.01},
+        "mcSingleStockVolPct": {"min": 0.0, "max": 100.0, "step": 0.5},
+        "mcBroadEquityVolPct": {"min": 0.0, "max": 100.0, "step": 0.5},
+        "mcSingleStockCorr": {"min": -0.99, "max": 0.99, "step": 0.01},
+        "simCustomShockPct": {"min": -90.0, "max": 0.0, "step": 1.0},
+        "simCustomDownMonths": {"min": 3.0, "max": 36.0, "step": 1.0},
+        "simCustomBroadBounceMonths": {"min": 3.0, "max": 75.0, "step": 1.0},
+        "simCustomStockBounceMonths": {"min": 3.0, "max": 75.0, "step": 1.0},
     }
     for ck in claim_keys:
         schema[ck] = {"min": 62.0, "max": 70.0, "step": 1.0}
@@ -396,6 +423,7 @@ def default_settings_snapshot(cfg: dict[str, Any] | None = None) -> dict[str, An
     snap: dict[str, Any] = {
         "holdingForecasts": {},
         "holdingHalfLives": {},
+        "holdingFeePct": {},
         "taxMode": "net",
         "pastReleaseValMode": "release",
         "simAnnualBurn": ref_burn,
@@ -425,7 +453,7 @@ def default_settings_snapshot(cfg: dict[str, Any] | None = None) -> dict[str, An
         "mcSuccessThresholdUsd": 0,
         "cohortCenterMode": "anchor",
         "cohortInflationMode": "real_cpi",
-        "cohortStartFrom": 1947,
+        "cohortStartFrom": -1,
         "ssnColaPct": cola_ref,
         "simMarriedFilingJointly": None,
         "simMinTaxBracketFloor": None,
@@ -515,7 +543,12 @@ def canonicalize_model_settings(
                     entry_out["risk_overridden"] = True
                 if v.get("vol_pct") is not None:
                     try:
-                        entry_out["vol_pct"] = round(float(v["vol_pct"]), 2)
+                        entry_out["vol_pct"] = round(max(0.0, min(150.0, float(v["vol_pct"]))), 2)
+                    except (TypeError, ValueError):
+                        pass
+                if v.get("fee_pct") is not None and not isinstance(v.get("fee_pct"), bool):
+                    try:
+                        entry_out["fee_pct"] = round(max(0.0, min(20.0, float(v["fee_pct"]))), 4)
                     except (TypeError, ValueError):
                         pass
                 seeded_hf[ks] = entry_out
@@ -539,6 +572,18 @@ def canonicalize_model_settings(
 
     base["holdingForecasts"] = seeded_hf
     base["holdingHalfLives"] = normalize_half_lives(src.get("holdingHalfLives"))
+    if isinstance(src.get("holdingFeePct"), dict):
+        clean_fees: dict[str, float] = {}
+        for fk_raw, fv_raw in src["holdingFeePct"].items():
+            if fv_raw is None or isinstance(fv_raw, bool):
+                continue
+            try:
+                fv_num = float(fv_raw)
+                if math.isfinite(fv_num):
+                    clean_fees[str(fk_raw)] = round(max(0.0, min(20.0, fv_num)), 4)
+            except (TypeError, ValueError):
+                pass
+        base["holdingFeePct"] = clean_fees
 
     # Scheduled Actions migration
     if "simIncludeScheduledActions" in src:
@@ -646,8 +691,21 @@ def canonicalize_model_settings(
         except (TypeError, ValueError):
             pass
 
-    if str(base.get("simActiveModel") or "") not in VALID_ACTIVE_MODELS:
+    raw_preset = str(base.get("simOrderPreset") or "").strip().lower()
+    if raw_preset in ("concentrated_first", "primary_first", "single_stock_first"):
+        base["simOrderPreset"] = "goog_first"
+
+    raw_am = str(base.get("simActiveModel") or "").strip().lower()
+    if raw_am == "probability":
+        base["simActiveModel"] = "range"
+    elif raw_am not in VALID_ACTIVE_MODELS:
         base["simActiveModel"] = "single_path"
+
+    raw_cim = str(base.get("cohortInflationMode") or "real_cpi").strip().lower()
+    base["cohortInflationMode"] = "flat" if raw_cim in ("flat", "nominal") else "real_cpi"
+
+    if src.get("cohortStartFrom") is None and "cohortStartFrom" in src:
+        base["cohortStartFrom"] = -1
 
     # Ensure any hypothetical asset IDs are present in simAssetOrder
     order_list = [str(x) for x in (base.get("simAssetOrder") or []) if x]
@@ -661,17 +719,17 @@ def canonicalize_model_settings(
     # Preserve investor SSN claim age keys and map neutral ssnInvestor{1,2}ClaimAge aliases onto active claim_keys
     claim_keys, _, _, _ = _load_project_defaults(eff_cfg)
     for k, v in src.items():
-        if k.startswith("ssn") and k.endswith("ClaimAge") and v is not None:
+        if k.startswith("ssn") and k.endswith("ClaimAge") and v is not None and not isinstance(v, bool):
             try:
-                base[k] = int(round(float(v)))
+                base[k] = max(62, min(70, int(round(float(v)))))
             except (TypeError, ValueError):
                 pass
     for idx, neutral_ck in enumerate(("ssnInvestor1ClaimAge", "ssnInvestor2ClaimAge")):
-        if neutral_ck in src and src[neutral_ck] is not None and idx < len(claim_keys):
+        if neutral_ck in src and src[neutral_ck] is not None and not isinstance(src[neutral_ck], bool) and idx < len(claim_keys):
             target_ck = claim_keys[idx]
             if target_ck not in src or src[target_ck] is None:
                 try:
-                    base[target_ck] = int(round(float(src[neutral_ck])))
+                    base[target_ck] = max(62, min(70, int(round(float(src[neutral_ck])))))
                 except (TypeError, ValueError):
                     pass
 
@@ -680,6 +738,7 @@ def canonicalize_model_settings(
 
     cfg_fams = resolve_family_members(eff_cfg) if isinstance(eff_cfg, dict) else []
     cfg_invs = (eff_cfg or {}).get("investors") if isinstance(eff_cfg, dict) else None
+    ssn_fams = [m for m in cfg_fams if isinstance(m, dict) and m.get("is_ssn_contributor")]
     for idx, ret_key in enumerate(("simInvestor1RetirementAge", "simInvestor2RetirementAge")):
         raw_ret = src.get(ret_key)
         if raw_ret is None or isinstance(raw_ret, bool) or raw_ret == "":
@@ -691,7 +750,12 @@ def canonicalize_model_settings(
             base[ret_key] = None
             continue
         ms_cap = 100
-        if isinstance(cfg_invs, list) and idx < len(cfg_invs) and isinstance(cfg_invs[idx], dict):
+        if idx < len(ssn_fams):
+            try:
+                ms_cap = max(18, min(100, int(round(float(ssn_fams[idx].get("milestone_age", 85))))))
+            except (TypeError, ValueError):
+                ms_cap = 85
+        elif isinstance(cfg_invs, list) and idx < len(cfg_invs) and isinstance(cfg_invs[idx], dict):
             try:
                 ms_cap = max(18, min(100, int(round(float(cfg_invs[idx].get("milestone_age", 85))))))
             except (TypeError, ValueError):

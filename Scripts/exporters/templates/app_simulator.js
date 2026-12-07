@@ -35,11 +35,15 @@
       );
       const mult = (typeof simOptimismMultiplier === "number") ? simOptimismMultiplier : 1.0;
       const effGp = isContractualFixed ? baseGp : (baseGp * mult);
-      const liveFee = (typeof holdingFeePct !== "undefined" && holdingFeePct && holdingFeePct[fk] != null)
-        ? Number(holdingFeePct[fk])
-        : (asset.fee_pct != null ? Number(asset.fee_pct) : 0.0);
-      const advFee = Number.isFinite(liveFee) ? Math.max(0, liveFee) : 0.0;
-      const erPct = asset.is_hypothetical ? advFee : (advFee + (Number(asset.expense_ratio_pct) || 0.0));
+      const liveFee = (resolved.fee_pct != null && Number.isFinite(Number(resolved.fee_pct)))
+        ? Number(resolved.fee_pct)
+        : ((typeof holdingFeePct !== "undefined" && holdingFeePct && holdingFeePct[fk] != null)
+            ? Number(holdingFeePct[fk])
+            : ((typeof holdingFeePct !== "undefined" && holdingFeePct && holdingFeePct[aid] != null)
+                ? Number(holdingFeePct[aid])
+                : (asset.fee_pct != null ? Number(asset.fee_pct) : 0.0)));
+      const advFee = Number.isFinite(liveFee) ? Math.max(0, Math.min(20, liveFee)) : 0.0;
+      const erPct = asset.is_hypothetical ? (advFee + (Number(asset.expense_ratio_pct) || 0.0)) : advFee;
       return {
         growth_pct: effGp,
         net_growth_pct: effGp - erPct,
@@ -65,8 +69,9 @@
         const eqFloor = holdingFadeTarget(a);
         if (eqFloor == null) continue;
         const fc = resolveSimAssetForecast(a);
-        const forced = fc.risk_class === "single_stock" ? mc.googExpectedPct ?? mc.singleStockExpectedPct
-          : mc.nonGoogExpectedPct ?? mc.broadEquityExpectedPct;
+        const forced = fc.risk_class === "single_stock"
+          ? (mc.googExpectedPct ?? mc.singleStockExpectedPct)
+          : ((fc.risk_class === "broad_equity" && a.rate_model !== "fixed") ? (mc.nonGoogExpectedPct ?? mc.broadEquityExpectedPct) : null);
         const lockYrs = contractualLockYears(a);
         if (forced != null || fc.growth_multiplier === 0 || (fc.risk_class === "cash_fixed" && (fc.risk_overridden || lockYrs === 0))) continue; // Explicit Monte Carlo test assumptions specify a constant mean.
         const effHl = holdingHalfLife(a, false, holdingHalfLives, fc);
@@ -103,7 +108,7 @@
       const rates = {};
       (SIM_ASSETS || []).forEach(a => {
         const fc = resolveSimAssetForecast(a);
-        a._is_forecast_override = Boolean(fc.is_override);
+        a._is_forecast_override = Boolean(fc.is_override) && !Boolean(fc.use_reference);
         a._live_fee_pct = fc.fee_pct || 0.0;
         const rc = fc.risk_class;
         const annDec = (riskClassAnnualOverrides && riskClassAnnualOverrides[rc] != null)
@@ -215,9 +220,34 @@
         defBd = Number(rmdInv.birth_day) || 1;
       }
 
+      const annBurnCfg = Math.max(0.0, Number(typeof simAnnualBurn !== "undefined" && simAnnualBurn != null ? simAnnualBurn : 0.0) || 0.0);
+      let spouseDeathYear = null;
+      if (isMfj) {
+        const ssnInvsForMort = (typeof SSN_INVESTORS !== "undefined" && Array.isArray(SSN_INVESTORS)) ? SSN_INVESTORS : [];
+        const mortSources = ssnInvsForMort.length >= 2 ? ssnInvsForMort.slice(0, 2) : (famMembers.length > 0 ? famMembers : invs).slice(0, 2);
+        const deathYrs = [];
+        mortSources.slice(0, 2).forEach((mSrc, idxM) => {
+          if (!mSrc || typeof mSrc !== "object") return;
+          let mVal = mSrc.mortality_age ?? mSrc.ssn_mortality_age;
+          if (mVal == null && idxM < invs.length && invs[idxM] && typeof invs[idxM] === "object") {
+            mVal = invs[idxM].mortality_age ?? invs[idxM].ssn_mortality_age;
+          }
+          if (mVal == null || !Number.isFinite(Number(mVal))) return;
+          const mortF = Number(mVal);
+          const bRawM = String(mSrc.birth_date || mSrc.birth_iso || "");
+          const bPtsM = bRawM.split("-");
+          const byM = Number(mSrc.birth_year || (/^\d{4}$/.test(bPtsM[0] || "") ? parseInt(bPtsM[0], 10) : 0)) || 1975;
+          let bmM = Number(mSrc.birth_month || (/^\d{1,2}$/.test(bPtsM[1] || "") ? parseInt(bPtsM[1], 10) : 1)) || 1;
+          bmM = Math.max(1, Math.min(12, bmM));
+          deathYrs.push(Math.floor((byM * 12 + (bmM - 1) + Math.round(mortF * 12.0)) / 12));
+        });
+        if (deathYrs.length > 0) spouseDeathYear = Math.min(...deathYrs);
+      }
+
       return {
         progressive: true,
         is_mfj: isMfj,
+        spouse_death_year: spouseDeathYear,
         mfj_eligible: mfjEligible,
         total_family: totalFamily,
         adult_count: adultCount,
@@ -232,12 +262,14 @@
         default_birth_year: defBy,
         default_birth_month: defBm,
         default_birth_day: defBd,
+        ann_burn: annBurnCfg,
         work_plan: buildWorkPlanConfig(),
       };
     }
 
     const IRS_CATCHUP_50_USD = 8000.0;
     const IRS_SUPER_CATCHUP_60_63_USD = 11250.0;
+    const IRS_IRA_CATCHUP_50_USD = 1100.0;
     const MAX_WORK_PLAN_ANNUAL_USD_JS = 50000000;
     const _SAFE_BUCKET_ID_RE_JS = /^[A-Za-z0-9_.:-]{0,80}$/;
 
@@ -457,7 +489,7 @@
       } else if (tm === "TAX_FREE") {
         st.val += nomAmt;
         if (!isEmployerMatch) st.costBasis += nomAmt;
-      } else if (Array.isArray(st.tranches) && tm === "LTCG_TRANCHES") {
+      } else if (Array.isArray(st.tranches) && (tm === "LTCG_TRANCHES" || st.tranches.length > 0)) {
         st.tranches.push({ vestIso: iso, shares: 0.0, vested: true, val: nomAmt, costBasis: nomAmt });
         st.val = st.tranches.reduce((s, t) => s + t.val, 0.0);
         st.costBasis = st.tranches.reduce((s, t) => s + t.costBasis, 0.0);
@@ -468,26 +500,126 @@
       return nomAmt;
     }
 
+    function computeW2OrdFloorForYear(stateMap, tc, yr, dfl) {
+      if (!stateMap || !stateMap._hasSimState) return 0.0;
+      const wpCfg = tc ? tc.work_plan : null;
+      const workers = (wpCfg && Array.isArray(wpCfg.workers)) ? wpCfg.workers : null;
+      if (!workers || workers.length === 0) return 0.0;
+      const annBurn = Math.max(0.0, Number(tc.ann_burn || 0.0));
+      let totW2Real = 0.0;
+      let fullBurnClaimedFrac = 0.0;
+      const yrIsoJan = `${String(yr).padStart(4, "0")}-01-01`;
+      for (let wi = 0; wi < workers.length; wi++) {
+        const w = workers[wi];
+        const retYm = String(w.ret_ym || "");
+        if (retYm.length < 7) continue;
+        const retYr = parseInt(retYm.slice(0, 4), 10);
+        const retMo = parseInt(retYm.slice(5, 7), 10);
+        let wFrac = 0.0;
+        if (yr < retYr) wFrac = 1.0;
+        else if (yr === retYr) wFrac = Math.max(0, retMo - 1) / 12.0;
+        if (wFrac <= 0.0) continue;
+
+        const th = Number(w.annual_take_home || 0.0);
+        const bo = Number(w.annual_budget_offset || 0.0);
+        let payBase = 0.0;
+        if (th > 0.0) {
+          payBase = th * wFrac;
+        } else if (bo > 0.0) {
+          payBase = bo * wFrac;
+        } else if (w.covers_full_burn && annBurn > 0.0) {
+          const remFb = Math.max(0.0, wFrac - fullBurnClaimedFrac);
+          payBase = annBurn * remFb;
+          fullBurnClaimedFrac = Math.max(fullBurnClaimedFrac, wFrac);
+        }
+
+        const attainedAge = yr - Number(w.birth_year || 1975);
+        let remPlanCu = (attainedAge >= 60 && attainedAge <= 63)
+          ? IRS_SUPER_CATCHUP_60_63_USD
+          : (attainedAge >= 50 ? IRS_CATCHUP_50_USD : 0.0);
+        let remIraCu = attainedAge >= 50 ? IRS_IRA_CATCHUP_50_USD : 0.0;
+        let taxableContribReal = 0.0;
+        const contribs = Array.isArray(w.contributions) ? w.contributions : [];
+        for (let ci = 0; ci < contribs.length; ci++) {
+          const crow = contribs[ci];
+          const pacingMode = String(crow.pacing || "monthly");
+          let cFrac;
+          if (pacingMode === "q1_frontloaded") {
+            const q1Mos = yr < retYr ? 3 : Math.max(0, Math.min(3, retMo - 1));
+            cFrac = q1Mos / 3.0;
+          } else {
+            cFrac = wFrac;
+          }
+          if (cFrac <= 0.0) continue;
+          const tid = String(crow.target_asset_id || "");
+          const tSt = tid ? stateMap[tid] : null;
+          const tValid = Boolean(tSt && !tSt.is_unvested_goog && !isSimBucketLocked(tSt, yrIsoJan));
+          const empBase = Number(crow.employee_annual || 0.0);
+          let cuW = 0.0;
+          if (tValid && crow.age_50_catchup) {
+            const tWrap = String(tSt.tax_wrapper || "").toUpperCase();
+            if (tWrap === "TRAD_IRA" || tWrap === "ROTH_IRA") {
+              cuW = remIraCu;
+              remIraCu = 0.0;
+            } else {
+              cuW = remPlanCu;
+              remPlanCu = 0.0;
+            }
+          }
+          if (tValid && String(tSt.tax_model || "") !== "ORDINARY_FULL") {
+            taxableContribReal += (empBase + cuW) * cFrac;
+          }
+          const matchBase = Number(crow.employer_match_annual || 0.0);
+          const matchRatePct = Number(crow.match_rate_pct || 0.0);
+          let effM = matchBase;
+          if (matchRatePct > 0.0) {
+            const rawM = empBase * (matchRatePct / 100.0);
+            effM = matchBase > 0.0 ? Math.min(matchBase, rawM) : rawM;
+          }
+          if (effM > 0.0) {
+            const mid = String(crow.match_target_asset_id || tid);
+            const mSt = mid ? stateMap[mid] : null;
+            const mValid = Boolean(mSt && !mSt.is_unvested_goog && !isSimBucketLocked(mSt, yrIsoJan));
+            if (mValid && String(mSt.tax_model || "") === "TAX_FREE") {
+              taxableContribReal += effM * cFrac;
+            }
+          }
+        }
+        totW2Real += payBase + taxableContribReal;
+      }
+      return totW2Real * dfl;
+    }
+
     function ensureTaxYtd(stateMap, iso, dfl) {
       const tc = stateMap._taxCfg;
       if (!tc || !tc.progressive) return null;
       const yr = parseInt(iso.slice(0, 4), 10);
       let ytd = stateMap._taxYtd;
       if (!ytd || ytd.year !== yr) {
-        const isMfj = Boolean(tc.is_mfj);
+        const spouseDeathYr = tc.spouse_death_year;
+        const isMfj = Boolean(tc.is_mfj) && (spouseDeathYr == null || yr <= Number(spouseDeathYr));
         const stdDed = FED_STD_DED_2026[isMfj] * dfl;
         const flMap = isMfj ? FLOOR_TAXABLE_STARTS_MFJ : FLOOR_TAXABLE_STARTS_SINGLE;
         const flStart = flMap[String(tc.floor_key || "none")] ?? -1.0;
-        const initAgi = flStart < 0 ? 0.0 : (stdDed + flStart * dfl);
+        const floorAgi = flStart < 0 ? 0.0 : (stdDed + flStart * dfl);
+        const w2Ord = computeW2OrdFloorForYear(stateMap, tc, yr, dfl);
+        const initAgi = Math.max(floorAgi, w2Ord);
         ytd = {
           year: yr,
           dfl,
+          is_mfj: isMfj,
           agi_ord: initAgi,
           init_floor_ord: initAgi,
+          outside_ord: initAgi,
+          ord_nii: 0.0,
+          state_agi: initAgi,
           rmd_ord: 0.0,
           vest_ord: 0.0,
           yield_ord: 0.0,
           ssn_taxable: 0.0,
+          ssn_gross_ytd: 0.0,
+          sim_months_completed: 0,
+          lump_non_ssn_ytd: 0.0,
           ltcg: 0.0,
           muni_int: 0.0,
           ord_loss_offset_used: 0.0,
@@ -495,8 +627,57 @@
         stateMap._taxYtd = ytd;
       } else {
         ytd.dfl = dfl;
+        if (ytd.is_mfj === undefined) {
+          const spouseDeathYr = tc.spouse_death_year;
+          ytd.is_mfj = Boolean(tc.is_mfj) && (spouseDeathYr == null || yr <= Number(spouseDeathYr));
+        }
+        if (ytd.ord_nii === undefined) ytd.ord_nii = 0.0;
+        if (ytd.state_agi === undefined) ytd.state_agi = Number(ytd.agi_ord || 0.0) + Number(ytd.ltcg || 0.0);
+        if (ytd.outside_ord === undefined) ytd.outside_ord = Number(ytd.init_floor_ord || 0.0) + Number(ytd.vest_ord || 0.0);
       }
       return ytd;
+    }
+
+    function form1040TotalTax(ordAgi, ltcg, ordNii, stateAgi, tc, dfl, isMfj) {
+      const stdDed = FED_STD_DED_2026[isMfj] * dfl;
+      const taxOrd = Math.max(0.0, ordAgi - stdDed);
+      const tops = isMfj ? FED_ORD_TOPS_MFJ : FED_ORD_TOPS_SINGLE;
+      let fedOrd = 0.0;
+      if (taxOrd > 0.0) {
+        let prevB = 0.0;
+        for (let i = 0; i < tops.length; i++) {
+          const bLim = tops[i] * dfl;
+          if (taxOrd <= bLim) {
+            fedOrd += (taxOrd - prevB) * FED_ORD_LOW_RATES[i];
+            prevB = taxOrd;
+            break;
+          }
+          fedOrd += (bLim - prevB) * FED_ORD_LOW_RATES[i];
+          prevB = bLim;
+        }
+        if (taxOrd > prevB) {
+          fedOrd += (taxOrd - prevB) * Number(tc.fed_ord_top ?? 0.37);
+        }
+      }
+
+      const totTaxable = Math.max(0.0, ordAgi + ltcg - stdDed);
+      let fedLtcg = 0.0;
+      if (totTaxable > taxOrd) {
+        const gTops = isMfj ? FED_LTCG_TOPS_MFJ : FED_LTCG_TOPS_SINGLE;
+        const g0 = gTops[0] * dfl;
+        const g1 = gTops[1] * dfl;
+        const seg15 = Math.max(0.0, Math.min(totTaxable, g1) - Math.max(taxOrd, g0));
+        const seg20 = Math.max(0.0, totTaxable - Math.max(taxOrd, g1));
+        fedLtcg = 0.15 * seg15 + Number(tc.fed_ltcg_top ?? 0.20) * seg20;
+      }
+
+      const niitT = isMfj ? 250000.0 : 200000.0;
+      const magi = ordAgi + ltcg;
+      const nii = ordNii + ltcg;
+      const niitTax = Number(tc.niit_rate ?? 0.038) * Math.max(0.0, Math.min(nii, magi - niitT));
+
+      const stateTax = Number(tc.state_rate ?? 0.0) * Math.max(0.0, stateAgi - stdDed);
+      return fedOrd + fedLtcg + niitTax + stateTax;
     }
 
     function ownerIsPre59Half(st, stateMap, iso) {
@@ -624,37 +805,82 @@
       return uniq;
     }
 
+    function form1040OrdGrossBreakpoints(curOrd, curLtcg, curOrdNii, curStateAgi, maxGross, lossCap, tc, dfl, isMfj, hasState) {
+      const stdDed = FED_STD_DED_2026[isMfj] * dfl;
+      const ordTops = isMfj ? FED_ORD_TOPS_MFJ : FED_ORD_TOPS_SINGLE;
+      const ltcgTops = isMfj ? FED_LTCG_TOPS_MFJ : FED_LTCG_TOPS_SINGLE;
+      const niitT = isMfj ? 250000.0 : 200000.0;
+      const curMagi = curOrd + curLtcg;
+      const curNii = curOrdNii + curLtcg;
+
+      const pts = [0.0, maxGross];
+      if (lossCap > 0.0 && lossCap < maxGross) pts.push(lossCap);
+      const rawDx = [stdDed - curOrd];
+      for (let i = 0; i < ordTops.length; i++) rawDx.push(stdDed + ordTops[i] * dfl - curOrd);
+      if (curLtcg > 1e-9) {
+        rawDx.push(stdDed - curLtcg - curOrd);
+        for (let i = 0; i < ltcgTops.length; i++) {
+          rawDx.push(stdDed + ltcgTops[i] * dfl - curOrd);
+          rawDx.push(stdDed + ltcgTops[i] * dfl - curLtcg - curOrd);
+        }
+      }
+      rawDx.push(niitT - curMagi);
+      if (curNii > 1e-9) rawDx.push(niitT + curNii - curMagi);
+      if (hasState) rawDx.push(stdDed - curStateAgi);
+
+      for (let i = 0; i < rawDx.length; i++) {
+        const gPt = lossCap + rawDx[i];
+        if (gPt > 1e-12 && gPt < maxGross - 1e-12) pts.push(gPt);
+      }
+      pts.sort((a, b) => a - b);
+      const uniq = [pts[0]];
+      for (let i = 1; i < pts.length; i++) {
+        if (pts[i] - uniq[uniq.length - 1] > 1e-12) uniq.push(pts[i]);
+      }
+      return uniq;
+    }
+
+    function evalOrdIncrementTax(taxableDx, grossAmount, curOrd, curLtcg, curOrdNii, curStateAgi, tc, dfl, isMfj, applyNiit, stateRateOverride, extraPenalty, baseTax) {
+      const dNii = applyNiit ? taxableDx : 0.0;
+      const useStdState = stateRateOverride == null;
+      const dState = useStdState ? taxableDx : 0.0;
+      const tAfter = form1040TotalTax(curOrd + taxableDx, curLtcg, curOrdNii + dNii, curStateAgi + dState, tc, dfl, isMfj);
+      let tax = Math.max(0.0, tAfter - baseTax) + grossAmount * extraPenalty;
+      if (!useStdState && Number(stateRateOverride || 0.0) > 0.0) {
+        const stdDed = FED_STD_DED_2026[isMfj] * dfl;
+        const stDelta = Math.max(0.0, curStateAgi + taxableDx - stdDed) - Math.max(0.0, curStateAgi - stdDed);
+        tax += Number(stateRateOverride) * stDelta;
+      }
+      return tax;
+    }
+
     function taxOrdinaryIncrement(stateMap, grossAmount, iso, dfl, applyNiit, stateRateOverride = null, extraPenalty = 0.0, allowLossOffset = true, commit = true) {
       if (grossAmount <= 1e-9) return { tax: 0.0, lossSheltered: 0.0, taxSaved: 0.0 };
       const tc = stateMap._taxCfg;
       const ytd = ensureTaxYtd(stateMap, iso, dfl);
       if (!tc || !ytd) return { tax: 0.0, lossSheltered: 0.0, taxSaved: 0.0 };
-      const effState = stateRateOverride == null ? Number(tc.state_rate) : Number(stateRateOverride);
+      const isMfj = Boolean(ytd.is_mfj);
       const availLoss = Number(stateMap._lossCarryforward || 0.0);
       const remOrdOffset = allowLossOffset ? Math.max(0.0, 3000.0 - Number(ytd.ord_loss_offset_used || 0.0)) : 0.0;
       const lossCap = Math.min(grossAmount, availLoss, remOrdOffset);
 
       const curOrd = Number(ytd.agi_ord);
-      const curMagi = curOrd + Number(ytd.ltcg);
-      const pts = ordDxBreakpoints(curOrd, curMagi, grossAmount, lossCap, tc, dfl, applyNiit);
-      let tax = 0.0;
-      for (let i = 0; i < pts.length - 1; i++) {
-        const a0 = pts[i], a1 = pts[i + 1];
-        const seg = a1 - a0;
-        if (seg <= 1e-12) continue;
-        const mid = 0.5 * (a0 + a1);
-        if (mid < lossCap) {
-          tax += seg * extraPenalty;
-        } else {
-          const taxableDx = mid - lossCap;
-          const mr = ordMarginalRateAt(curOrd + taxableDx, curMagi + taxableDx, tc, dfl, applyNiit, effState, extraPenalty);
-          tax += seg * mr;
-        }
-      }
+      const curLtcg = Number(ytd.ltcg);
+      const curOrdNii = Number(ytd.ord_nii || 0.0);
+      const curStateAgi = Number(ytd.state_agi || 0.0);
+      const baseTax = form1040TotalTax(curOrd, curLtcg, curOrdNii, curStateAgi, tc, dfl, isMfj);
+
+      const taxableDx = Math.max(0.0, grossAmount - lossCap);
+      const tax = evalOrdIncrementTax(
+        taxableDx, grossAmount, curOrd, curLtcg, curOrdNii, curStateAgi, tc, dfl, isMfj, applyNiit, stateRateOverride, extraPenalty, baseTax
+      );
+
       let taxSaved = 0.0;
       if (lossCap > 0.005) {
-        const mrSaved = ordMarginalRateAt(curOrd + 0.5 * lossCap, curMagi + 0.5 * lossCap, tc, dfl, applyNiit, effState, 0.0);
-        taxSaved = lossCap * mrSaved;
+        const taxWithoutLoss = evalOrdIncrementTax(
+          grossAmount, grossAmount, curOrd, curLtcg, curOrdNii, curStateAgi, tc, dfl, isMfj, applyNiit, stateRateOverride, extraPenalty, baseTax
+        );
+        taxSaved = Math.max(0.0, taxWithoutLoss - tax);
         if (commit) {
           stateMap._lossCarryforward = Math.max(0.0, availLoss - lossCap);
           stateMap._totalLossUsed = (stateMap._totalLossUsed || 0) + lossCap;
@@ -662,38 +888,46 @@
           ytd.ord_loss_offset_used = (ytd.ord_loss_offset_used || 0) + lossCap;
         }
       }
-      if (commit) ytd.agi_ord = curOrd + Math.max(0.0, grossAmount - lossCap);
+      if (commit) {
+        ytd.agi_ord = curOrd + taxableDx;
+        if (applyNiit) ytd.ord_nii = curOrdNii + taxableDx;
+        if (stateRateOverride == null || Number(stateRateOverride) > 0.0) ytd.state_agi = curStateAgi + taxableDx;
+      }
       return { tax, lossSheltered: lossCap, taxSaved };
     }
 
-    // DA2-06 PARITY INVARIANT: Exact piecewise STCG net-to-gross solver (1:1 mirror of `_gross_for_net_stcg` in `simulator.py`).
+    // DA2-06 / H-2 PARITY INVARIANT: Exact piecewise STCG net-to-gross solver (1:1 mirror of `_gross_for_net_stcg` in `simulator.py`).
     function grossForNetStcg(stateMap, lotVal, gainRatio, targetNet, iso, dfl, applyState = true) {
       if (lotVal <= 1e-9 || targetNet <= 1e-9 || gainRatio <= 1e-9) return Math.min(lotVal, Math.max(0.0, targetNet));
       const tc = stateMap._taxCfg;
       const ytd = ensureTaxYtd(stateMap, iso, dfl);
       if (!tc || !ytd) return Math.min(lotVal, targetNet);
-      const effState = applyState ? Number(tc.state_rate) : 0.0;
+      const isMfj = Boolean(ytd.is_mfj);
+      const stOvr = applyState ? null : 0.0;
       const curOrd = Number(ytd.agi_ord);
-      const curMagi = curOrd + Number(ytd.ltcg);
+      const curLtcg = Number(ytd.ltcg);
+      const curOrdNii = Number(ytd.ord_nii || 0.0);
+      const curStateAgi = Number(ytd.state_agi || 0.0);
+      const baseTax = form1040TotalTax(curOrd, curLtcg, curOrdNii, curStateAgi, tc, dfl, isMfj);
       const maxU = lotVal * gainRatio;
-      const pts = ordDxBreakpoints(curOrd, curMagi, maxU, 0.0, tc, dfl, true);
-      let remNet = targetNet;
-      let grossAcc = 0.0;
-      for (let i = 0; i < pts.length - 1; i++) {
-        const u0 = pts[i], u1 = pts[i + 1];
-        const segU = u1 - u0;
-        if (segU <= 1e-12) continue;
-        const segGross = segU / gainRatio;
-        const mid = 0.5 * (u0 + u1);
-        const mrGain = ordMarginalRateAt(curOrd + mid, curMagi + mid, tc, dfl, true, effState, 0.0);
-        const nf = Math.max(0.01, 1.0 - mrGain * gainRatio);
-        const segNet = segGross * nf;
-        if (remNet <= segNet + 1e-9) {
-          grossAcc += Math.min(segGross, remNet / nf);
-          return Math.min(lotVal, grossAcc);
+      const uPts = form1040OrdGrossBreakpoints(curOrd, curLtcg, curOrdNii, curStateAgi, maxU, 0.0, tc, dfl, isMfj, applyState);
+
+      const netAtU = (uVal) => {
+        const gVal = uVal / gainRatio;
+        const tVal = evalOrdIncrementTax(uVal, uVal, curOrd, curLtcg, curOrdNii, curStateAgi, tc, dfl, isMfj, true, stOvr, 0.0, baseTax);
+        return gVal - tVal;
+      };
+      let netPrev = 0.0;
+      for (let i = 0; i < uPts.length - 1; i++) {
+        const u0 = uPts[i], u1 = uPts[i + 1];
+        const netNext = netAtU(u1);
+        if (targetNet <= netNext + 1e-9) {
+          const denom = netNext - netPrev;
+          if (denom <= 1e-12) return Math.min(lotVal, u0 / gainRatio);
+          const frac = Math.max(0.0, Math.min(1.0, (targetNet - netPrev) / denom));
+          return Math.min(lotVal, (u0 + frac * (u1 - u0)) / gainRatio);
         }
-        grossAcc += segGross;
-        remNet -= segNet;
+        netPrev = netNext;
       }
       return lotVal;
     }
@@ -703,63 +937,95 @@
       const tc = stateMap._taxCfg;
       const ytd = ensureTaxYtd(stateMap, iso, dfl);
       if (!tc || !ytd) return Math.min(maxGross, targetNet);
-      const effState = stateRateOverride == null ? Number(tc.state_rate) : Number(stateRateOverride);
+      const isMfj = Boolean(ytd.is_mfj);
       const availLoss = Number(stateMap._lossCarryforward || 0.0);
       const remOrdOffset = allowLossOffset ? Math.max(0.0, 3000.0 - Number(ytd.ord_loss_offset_used || 0.0)) : 0.0;
       const lossCap = Math.min(maxGross, availLoss, remOrdOffset);
 
       const curOrd = Number(ytd.agi_ord);
-      const curMagi = curOrd + Number(ytd.ltcg);
-      const pts = ordDxBreakpoints(curOrd, curMagi, maxGross, lossCap, tc, dfl, applyNiit);
-      let remNet = targetNet;
-      let grossAcc = 0.0;
-      for (let i = 0; i < pts.length - 1; i++) {
-        const a0 = pts[i], a1 = pts[i + 1];
-        const seg = a1 - a0;
-        if (seg <= 1e-12) continue;
-        const mid = 0.5 * (a0 + a1);
-        const mr = mid < lossCap
-          ? extraPenalty
-          : ordMarginalRateAt(curOrd + (mid - lossCap), curMagi + (mid - lossCap), tc, dfl, applyNiit, effState, extraPenalty);
-        const nf = Math.max(0.01, 1.0 - mr);
-        const segNet = seg * nf;
-        if (remNet <= segNet + 1e-9) {
-          grossAcc += Math.min(seg, remNet / nf);
-          return Math.min(maxGross, grossAcc);
+      const curLtcg = Number(ytd.ltcg);
+      const curOrdNii = Number(ytd.ord_nii || 0.0);
+      const curStateAgi = Number(ytd.state_agi || 0.0);
+      const baseTax = form1040TotalTax(curOrd, curLtcg, curOrdNii, curStateAgi, tc, dfl, isMfj);
+      const hasState = stateRateOverride == null || Number(stateRateOverride) > 0.0;
+      const gPts = form1040OrdGrossBreakpoints(curOrd, curLtcg, curOrdNii, curStateAgi, maxGross, lossCap, tc, dfl, isMfj, hasState);
+
+      const netAtG = (gVal) => {
+        const txDx = Math.max(0.0, gVal - lossCap);
+        const tVal = evalOrdIncrementTax(txDx, gVal, curOrd, curLtcg, curOrdNii, curStateAgi, tc, dfl, isMfj, applyNiit, stateRateOverride, extraPenalty, baseTax);
+        return gVal - tVal;
+      };
+      let netPrev = 0.0;
+      for (let i = 0; i < gPts.length - 1; i++) {
+        const g0 = gPts[i], g1 = gPts[i + 1];
+        const netNext = netAtG(g1);
+        if (targetNet <= netNext + 1e-9) {
+          const denom = netNext - netPrev;
+          if (denom <= 1e-12) return Math.min(maxGross, g0);
+          const frac = Math.max(0.0, Math.min(1.0, (targetNet - netPrev) / denom));
+          return Math.min(maxGross, g0 + frac * (g1 - g0));
         }
-        grossAcc += seg;
-        remNet -= segNet;
+        netPrev = netNext;
       }
       return maxGross;
     }
 
-    function ltcgMarginalRateAt(stackPos, magiPos, tc, dfl, effStateRate) {
-      const isMfj = Boolean(tc.is_mfj);
-      const stdDed = FED_STD_DED_2026[isMfj] * dfl;
-      const tops = isMfj ? FED_LTCG_TOPS_MFJ : FED_LTCG_TOPS_SINGLE;
-      let fedR;
-      if (stackPos < tops[0] * dfl - 1e-9) fedR = 0.0;
-      else if (stackPos < tops[1] * dfl - 1e-9) fedR = 0.15;
-      else fedR = Number(tc.fed_ltcg_top);
-      const niitT = isMfj ? 250000.0 : 200000.0;
-      const niitR = magiPos >= niitT - 1e-9 ? Number(tc.niit_rate) : 0.0;
-      const stR = magiPos >= stdDed - 1e-9 ? effStateRate : 0.0;
-      return Math.min(0.95, Math.max(0.0, fedR + niitR + stR));
+    function grossForNetProRataOrdinary(stateMap, maxGross, taxableRatio, targetNet, iso, dfl, extraPenalty = 0.0) {
+      if (maxGross <= 1e-9 || targetNet <= 1e-9) return 0.0;
+      if (taxableRatio <= 1e-9) return Math.min(maxGross, targetNet);
+      if (taxableRatio >= 1.0 - 1e-9) {
+        return grossForNetOrdinary(stateMap, maxGross, targetNet, iso, dfl, false, null, extraPenalty, true);
+      }
+      const tc = stateMap._taxCfg;
+      const ytd = ensureTaxYtd(stateMap, iso, dfl);
+      if (!tc || !ytd) return Math.min(maxGross, targetNet);
+      const isMfj = Boolean(ytd.is_mfj);
+      const availLoss = Number(stateMap._lossCarryforward || 0.0);
+      const remOrdOffset = Math.max(0.0, 3000.0 - Number(ytd.ord_loss_offset_used || 0.0));
+      const maxU = maxGross * taxableRatio;
+      const lossCap = Math.min(maxU, availLoss, remOrdOffset);
+      const curOrd = Number(ytd.agi_ord);
+      const curLtcg = Number(ytd.ltcg);
+      const curOrdNii = Number(ytd.ord_nii || 0.0);
+      const curStateAgi = Number(ytd.state_agi || 0.0);
+      const baseTax = form1040TotalTax(curOrd, curLtcg, curOrdNii, curStateAgi, tc, dfl, isMfj);
+      const uPts = form1040OrdGrossBreakpoints(curOrd, curLtcg, curOrdNii, curStateAgi, maxU, lossCap, tc, dfl, isMfj, true);
+      const netAtU = (uVal) => {
+        const gVal = uVal / taxableRatio;
+        const txDx = Math.max(0.0, uVal - lossCap);
+        const tVal = evalOrdIncrementTax(txDx, uVal, curOrd, curLtcg, curOrdNii, curStateAgi, tc, dfl, isMfj, false, null, extraPenalty, baseTax);
+        return gVal - tVal;
+      };
+      let netPrev = 0.0;
+      for (let i = 0; i < uPts.length - 1; i++) {
+        const u0 = uPts[i], u1 = uPts[i + 1];
+        const netNext = netAtU(u1);
+        if (targetNet <= netNext + 1e-9) {
+          const denom = netNext - netPrev;
+          if (denom <= 1e-12) return Math.min(maxGross, u0 / taxableRatio);
+          const frac = Math.max(0.0, Math.min(1.0, (targetNet - netPrev) / denom));
+          return Math.min(maxGross, (u0 + frac * (u1 - u0)) / taxableRatio);
+        }
+        netPrev = netNext;
+      }
+      return maxGross;
     }
 
-    function ltcgUBreakpoints(stackBase, curMagi, maxU, tc, dfl) {
-      const isMfj = Boolean(tc.is_mfj);
+    function form1040LtcgUBreakpoints(curOrd, curLtcg, curStateAgi, maxU, dfl, isMfj, applyState) {
       const stdDed = FED_STD_DED_2026[isMfj] * dfl;
       const tops = isMfj ? FED_LTCG_TOPS_MFJ : FED_LTCG_TOPS_SINGLE;
       const niitT = isMfj ? 250000.0 : 200000.0;
+      const curMagi = curOrd + curLtcg;
       const pts = [0.0, maxU];
-      for (let i = 0; i < tops.length; i++) {
-        const du = tops[i] * dfl - stackBase;
-        if (du > 0.0 && du < maxU) pts.push(du);
-      }
-      for (const mT of [stdDed, niitT]) {
-        const duM = mT - curMagi;
-        if (duM > 0.0 && duM < maxU) pts.push(duM);
+      const rawDu = [
+        stdDed - curMagi,
+        stdDed + tops[0] * dfl - curMagi,
+        stdDed + tops[1] * dfl - curMagi,
+        niitT - curMagi,
+      ];
+      if (applyState) rawDu.push(stdDed - curStateAgi);
+      for (let i = 0; i < rawDu.length; i++) {
+        if (rawDu[i] > 1e-12 && rawDu[i] < maxU - 1e-12) pts.push(rawDu[i]);
       }
       pts.sort((a, b) => a - b);
       const uniq = [pts[0]];
@@ -774,22 +1040,19 @@
       const tc = stateMap._taxCfg;
       const ytd = ensureTaxYtd(stateMap, iso, dfl);
       if (!tc || !ytd) return 0.0;
-      const isMfj = Boolean(tc.is_mfj);
-      const stdDed = FED_STD_DED_2026[isMfj] * dfl;
-      const effState = applyState ? Number(tc.state_rate) : 0.0;
-      const curOrdTaxable = Math.max(0.0, Number(ytd.agi_ord) - stdDed);
-      const stackBase = curOrdTaxable + Number(ytd.ltcg);
-      const curMagi = Number(ytd.agi_ord) + Number(ytd.ltcg);
-      const pts = ltcgUBreakpoints(stackBase, curMagi, taxableGain, tc, dfl);
-      let tax = 0.0;
-      for (let i = 0; i < pts.length - 1; i++) {
-        const u0 = pts[i], u1 = pts[i + 1];
-        const seg = u1 - u0;
-        if (seg <= 1e-12) continue;
-        const mid = 0.5 * (u0 + u1);
-        tax += seg * ltcgMarginalRateAt(stackBase + mid, curMagi + mid, tc, dfl, effState);
+      const isMfj = Boolean(ytd.is_mfj);
+      const curOrd = Number(ytd.agi_ord);
+      const curLtcg = Number(ytd.ltcg);
+      const curOrdNii = Number(ytd.ord_nii || 0.0);
+      const curStateAgi = Number(ytd.state_agi || 0.0);
+      const baseTax = form1040TotalTax(curOrd, curLtcg, curOrdNii, curStateAgi, tc, dfl, isMfj);
+      const dState = applyState ? taxableGain : 0.0;
+      const afterTax = form1040TotalTax(curOrd, curLtcg + taxableGain, curOrdNii, curStateAgi + dState, tc, dfl, isMfj);
+      const tax = Math.max(0.0, afterTax - baseTax);
+      if (commit) {
+        ytd.ltcg = curLtcg + taxableGain;
+        if (applyState) ytd.state_agi = curStateAgi + taxableGain;
       }
-      if (commit) ytd.ltcg = Number(ytd.ltcg) + taxableGain;
       return tax;
     }
 
@@ -798,59 +1061,63 @@
       const tc = stateMap._taxCfg;
       const ytd = ensureTaxYtd(stateMap, iso, dfl);
       if (!tc || !ytd) return Math.min(lotVal, targetNet);
-      const isMfj = Boolean(tc.is_mfj);
-      const stdDed = FED_STD_DED_2026[isMfj] * dfl;
-      const effState = applyState ? Number(tc.state_rate) : 0.0;
-      const curOrdTaxable = Math.max(0.0, Number(ytd.agi_ord) - stdDed);
-      const stackBase = curOrdTaxable + Number(ytd.ltcg);
-      const curMagi = Number(ytd.agi_ord) + Number(ytd.ltcg);
+      const isMfj = Boolean(ytd.is_mfj);
+      const curOrd = Number(ytd.agi_ord);
+      const curLtcg = Number(ytd.ltcg);
+      const curOrdNii = Number(ytd.ord_nii || 0.0);
+      const curStateAgi = Number(ytd.state_agi || 0.0);
+      const baseTax = form1040TotalTax(curOrd, curLtcg, curOrdNii, curStateAgi, tc, dfl, isMfj);
       const maxU = lotVal * gainRatio;
-      const pts = ltcgUBreakpoints(stackBase, curMagi, maxU, tc, dfl);
-      let remNet = targetNet;
-      let grossAcc = 0.0;
-      for (let i = 0; i < pts.length - 1; i++) {
-        const u0 = pts[i], u1 = pts[i + 1];
-        const segU = u1 - u0;
-        if (segU <= 1e-12) continue;
-        const segGross = segU / gainRatio;
-        const mid = 0.5 * (u0 + u1);
-        const mrGain = ltcgMarginalRateAt(stackBase + mid, curMagi + mid, tc, dfl, effState);
-        const nf = Math.max(0.01, 1.0 - mrGain * gainRatio);
-        const segNet = segGross * nf;
-        if (remNet <= segNet + 1e-9) {
-          grossAcc += Math.min(segGross, remNet / nf);
-          return Math.min(lotVal, grossAcc);
+      const uPts = form1040LtcgUBreakpoints(curOrd, curLtcg, curStateAgi, maxU, dfl, isMfj, applyState);
+
+      const netAtU = (uVal) => {
+        const gVal = uVal / gainRatio;
+        const dSt = applyState ? uVal : 0.0;
+        const tAfter = form1040TotalTax(curOrd, curLtcg + uVal, curOrdNii, curStateAgi + dSt, tc, dfl, isMfj);
+        return gVal - Math.max(0.0, tAfter - baseTax);
+      };
+      let netPrev = 0.0;
+      for (let i = 0; i < uPts.length - 1; i++) {
+        const u0 = uPts[i], u1 = uPts[i + 1];
+        const netNext = netAtU(u1);
+        if (targetNet <= netNext + 1e-9) {
+          const denom = netNext - netPrev;
+          if (denom <= 1e-12) return Math.min(lotVal, u0 / gainRatio);
+          const frac = Math.max(0.0, Math.min(1.0, (targetNet - netPrev) / denom));
+          return Math.min(lotVal, (u0 + frac * (u1 - u0)) / gainRatio);
         }
-        grossAcc += segGross;
-        remNet -= segNet;
+        netPrev = netNext;
       }
       return lotVal;
     }
 
-    // DA2-05 PARITY INVARIANT (lockstep with `_compute_progressive_ssn_mo` in `simulator.py`):
+    // DA2-05 / H-4 PARITY INVARIANT (lockstep with `_compute_progressive_ssn_mo` in `simulator.py`):
     // Annualize recurring non-SSN income when testing IRC §86 full-year `$32k/$44k` (`$25k/$34k` Single) thresholds.
     function computeProgressiveSsnMo(stateMap, ssnGrossMo, iso, dfl, estJanNonSsnIncome = 0.0) {
       if (ssnGrossMo <= 1e-6) return { tax: 0.0, net: 0.0 };
       const tc = stateMap._taxCfg;
       const ytd = ensureTaxYtd(stateMap, iso, dfl);
       if (!tc || !ytd) return { tax: 0.0, net: ssnGrossMo };
-      const isMfj = Boolean(tc.is_mfj);
+      const isMfj = Boolean(ytd.is_mfj);
       const t1 = isMfj ? 32000.0 : 25000.0;
       const t2 = isMfj ? 44000.0 : 34000.0;
       const annSsn = ssnGrossMo * 12.0;
-      const moNum = Math.max(1, Math.min(12, parseInt(iso.slice(5, 7), 10) || 1));
+      const prevM = Number(ytd.sim_months_completed || 0);
+      const curM = prevM + 1;
       const lumpOrd = Number(ytd.init_floor_ord || 0.0) + Number(ytd.rmd_ord || 0.0) + Number(ytd.vest_ord || 0.0);
       const yieldOrdYtd = Number(ytd.yield_ord || 0.0);
       const muniYtd = Number(ytd.muni_int || 0.0);
       const ssnTaxableYtd = Number(ytd.ssn_taxable || 0.0);
-      const annYieldAndMuni = (yieldOrdYtd + muniYtd) * (12.0 / moNum);
-      let annDraw = 0.0;
-      if (moNum > 1) {
-        const drawOrdYtd = Math.max(0.0, Number(ytd.agi_ord) - lumpOrd - yieldOrdYtd - ssnTaxableYtd);
-        annDraw = (drawOrdYtd + Number(ytd.ltcg)) * (12.0 / (moNum - 1.0));
-      } else {
-        annDraw = Math.max(0.0, estJanNonSsnIncome);
-      }
+      const annYieldAndMuni = (yieldOrdYtd + muniYtd) * (12.0 / curM);
+      const nonSsnDrawYtd = Math.max(
+        0.0,
+        Math.max(0.0, Number(ytd.agi_ord) - lumpOrd - yieldOrdYtd - ssnTaxableYtd) + Number(ytd.ltcg)
+      );
+      const lumpDraw = Math.min(nonSsnDrawYtd, Number(ytd.lump_non_ssn_ytd || 0.0));
+      const recurDraw = Math.max(0.0, nonSsnDrawYtd - lumpDraw);
+      const annDraw = prevM > 0
+        ? (lumpDraw + recurDraw * (12.0 / prevM))
+        : (lumpDraw + Math.max(0.0, estJanNonSsnIncome));
       const prov = lumpOrd + annYieldAndMuni + annDraw + 0.5 * annSsn;
       let taxableFrac = 0.0;
       if (prov <= t1) {
@@ -872,6 +1139,7 @@
 
     function cloneSimAssetState() {
       const stateMap = {
+        _hasSimState: true,
         _lossCarryforward: 0,
         _totalLossHarvested: 0,
         _totalLossUsed: 0,
@@ -958,11 +1226,23 @@
             ...baseStats,
             val: Number(a.current_value) || 0,
             costBasis: Number(a.cost_basis) || 0,
+            nondeductibleBasis: Math.max(0, Number(a.nondeductible_basis || a.after_tax_basis || 0)),
             tranches: [],
           };
         }
       });
       return stateMap;
+    }
+
+    // M-8 PARITY INVARIANT (lockstep with `_ord_nondeductible_basis` in `simulator.py`):
+    // Only explicit IRS Form 8606 `nondeductibleBasis` / `nondeductible_basis` / `after_tax_basis`
+    // recovers tax-free on `ORDINARY_FULL`; never read custodian book `costBasis` on pre-tax IRAs.
+    function ordNondeductibleBasis(st) {
+      if (!st) return 0.0;
+      if (st.nondeductibleBasis !== undefined && st.nondeductibleBasis !== null) {
+        return Math.max(0.0, Number(st.nondeductibleBasis) || 0.0);
+      }
+      return Math.max(0.0, Number(st.nondeductible_basis || st.after_tax_basis || 0.0));
     }
 
     // Sells from a capital-gain lot (`lot.val`, `lot.costBasis`), harvesting realized capital losses when underwater
@@ -1258,15 +1538,17 @@
         }
       } else if (st.tax_model === "ORDINARY_FULL") {
         if (st.val > 0.005 && remNetNeeded > 0.005) {
+          const ndB = ordNondeductibleBasis(st);
+          const txRatio = Math.max(0.0, Math.min(1.0, (Number(st.val) - ndB) / Number(st.val)));
           let gross, tax, netTake;
           if (useProg) {
-            gross = grossForNetOrdinary(stateMap, st.val, remNetNeeded, iso, dfl, false, null, earlyPen, true);
-            const ordRes = taxOrdinaryIncrement(stateMap, gross, iso, dfl, false, null, earlyPen, true);
+            gross = grossForNetProRataOrdinary(stateMap, st.val, txRatio, remNetNeeded, iso, dfl, earlyPen);
+            const ordRes = taxOrdinaryIncrement(stateMap, gross * txRatio, iso, dfl, false, null, earlyPen, true);
             tax = ordRes.tax;
             netTake = Math.max(0, gross - tax);
             rowLossShelt += ordRes.lossSheltered; rowTaxSav += ordRes.taxSaved;
           } else {
-            const netFactor = Math.max(0.01, 1.0 - (st.tax_rate || 0));
+            const netFactor = Math.max(0.01, 1.0 - (st.tax_rate || 0) * txRatio);
             const maxNet = st.val * netFactor;
             netTake = Math.min(remNetNeeded, maxNet);
             gross = netTake / netFactor;
@@ -1275,6 +1557,7 @@
           const frac = Math.min(1.0, gross / st.val);
           st.val = Math.max(0, st.val - gross);
           st.costBasis = Math.max(0, st.costBasis * (1.0 - frac));
+          st.nondeductibleBasis = Math.max(0, ndB * (1.0 - frac));
           remNetNeeded -= netTake;
           rowGross += gross; rowNet += netTake; rowTax += tax;
         }
@@ -1371,18 +1654,21 @@
       } else if (st.tax_model === "ORDINARY_FULL") {
         if (st.val > 0.005 && remGross > 0.005) {
           const gross = Math.min(remGross, st.val);
+          const ndB = ordNondeductibleBasis(st);
+          const txRatio = Math.max(0.0, Math.min(1.0, (Number(st.val) - ndB) / Number(st.val)));
           let tax;
           if (useProg) {
-            const ordRes = taxOrdinaryIncrement(stateMap, gross, iso, dfl, false, null, earlyPen, true);
+            const ordRes = taxOrdinaryIncrement(stateMap, gross * txRatio, iso, dfl, false, null, earlyPen, true);
             tax = ordRes.tax;
             rowLossShelt += ordRes.lossSheltered; rowTaxSav += ordRes.taxSaved;
           } else {
-            tax = gross * (st.tax_rate || 0);
+            tax = gross * txRatio * (st.tax_rate || 0);
           }
           const net = Math.max(0, gross - tax);
           const frac = Math.min(1.0, gross / st.val);
           st.val = Math.max(0, st.val - gross);
           st.costBasis = Math.max(0, st.costBasis * (1.0 - frac));
+          st.nondeductibleBasis = Math.max(0, ndB * (1.0 - frac));
           rowGross += gross; rowNet += net; rowTax += tax;
         }
       } else if (st.val > 0.005 && remGross > 0.005) {
@@ -1397,81 +1683,91 @@
       return { grossSold: rowGross, netProceeds: rowNet, taxPaid: rowTax, lossHarvested: rowLossHarv, lossSheltered: rowLossShelt, taxSaved: rowTaxSav };
     }
 
-    // DA2-09 PARITY INVARIANT: 1:1 mirror of `_liquidate_locked_annuity_corridor` in `simulator.py`.
+    // DA2-09 / C-2 PARITY INVARIANT: 1:1 mirror of `_liquidate_locked_annuity_corridor` in `simulator.py`.
     function liquidateLockedAnnuityCorridor(st, netNeeded, maxGross, stateMap, iso, fullLbl, recordStats, dfl = 1.0, surrFeeRate = 0.0) {
       let capG = Math.min(Number(st.val) || 0, maxGross);
       if (capG <= 0.005 || netNeeded <= 0.005) {
-        return { grossSold: 0, netProceeds: 0, taxPaid: 0, lossHarvested: 0, lossSheltered: 0, taxSaved: 0 };
+        return { grossSold: 0, netProceeds: 0, taxPaid: 0, surrenderFeePaid: 0, lossHarvested: 0, lossSheltered: 0, taxSaved: 0 };
       }
-      const keepMult = Math.max(0.50, 1.0 - Math.max(0.0, surrFeeRate));
-      let remPreSurr = netNeeded / keepMult;
-      let rowGross = 0, rowNet = 0, rowTax = 0, rowLossShelt = 0, rowTaxSav = 0;
+      const sRate = Math.max(0.0, Math.min(0.50, Number(surrFeeRate || 0.0)));
+      const keepMult = 1.0 - sRate;
+      let remNet = netNeeded;
+      let rowGross = 0, rowNet = 0, rowTax = 0, rowSurrFee = 0, rowLossShelt = 0, rowTaxSav = 0;
       const tc = stateMap._taxCfg;
       const useProg = Boolean(tc && tc.progressive && iso);
       const earlyPen = (useProg && ownerIsPre59Half(st, stateMap, iso)) ? 0.10 : 0.0;
 
       if (st.tax_model === "ANNUITY_LIFO") {
-        const earnings = Math.min(capG, Math.max(0, st.val - st.costBasis));
-        if (earnings > 0.005 && remPreSurr > 0.005) {
-          let grossE, taxE, netE;
+        const maxEarnG = Math.min(capG, Math.max(0, Number(st.val) - Number(st.costBasis || 0)));
+        const maxDEarn = maxEarnG * keepMult;
+        if (maxDEarn > 0.005 && remNet > 0.005) {
+          let dEarn, taxE, netE;
           if (useProg) {
-            grossE = grossForNetOrdinary(stateMap, earnings, remPreSurr, iso, dfl, true, null, earlyPen, true);
-            const ordRes = taxOrdinaryIncrement(stateMap, grossE, iso, dfl, true, null, earlyPen, true, true);
+            dEarn = grossForNetOrdinary(stateMap, maxDEarn, remNet, iso, dfl, true, null, earlyPen, true);
+            const ordRes = taxOrdinaryIncrement(stateMap, dEarn, iso, dfl, true, null, earlyPen, true, true);
             taxE = ordRes.tax;
-            netE = Math.max(0, grossE - taxE);
+            netE = Math.max(0, dEarn - taxE);
             rowLossShelt += ordRes.lossSheltered;
             rowTaxSav += ordRes.taxSaved;
           } else {
             const nf = Math.max(0.01, 1.0 - (st.tax_rate || 0));
-            netE = Math.min(remPreSurr, earnings * nf);
-            grossE = netE / nf;
-            taxE = grossE - netE;
+            netE = Math.min(remNet, maxDEarn * nf);
+            dEarn = netE / nf;
+            taxE = dEarn - netE;
           }
+          const grossE = Math.min(maxEarnG, dEarn / keepMult);
+          const feeE = Math.max(0, grossE - dEarn);
           st.val = Math.max(0, st.val - grossE);
           capG = Math.max(0, capG - grossE);
-          remPreSurr -= netE;
-          rowGross += grossE; rowNet += netE; rowTax += taxE;
+          remNet = Math.max(0, remNet - netE);
+          rowGross += grossE; rowNet += netE; rowTax += taxE; rowSurrFee += feeE;
         }
-        if (capG > 0.005 && remPreSurr > 0.005 && st.val <= st.costBasis + 0.01) {
-          const prin = Math.min(remPreSurr, capG, st.val);
-          st.val = Math.max(0, st.val - prin);
-          st.costBasis = Math.max(0, st.costBasis - prin);
-          rowGross += prin; rowNet += prin;
+        if (capG > 0.005 && remNet > 0.005 && Number(st.val) <= Number(st.costBasis || 0) + 0.05) {
+          const availPrinG = Math.min(capG, Number(st.val));
+          const dPrin = Math.min(remNet, availPrinG * keepMult);
+          const grossPrin = Math.min(availPrinG, dPrin / keepMult);
+          const feePrin = Math.max(0, grossPrin - dPrin);
+          st.val = Math.max(0, st.val - grossPrin);
+          st.costBasis = Math.max(0, Number(st.costBasis || 0) - grossPrin);
+          rowGross += grossPrin; rowNet += dPrin; rowSurrFee += feePrin;
         }
       } else if (st.tax_model === "ORDINARY_FULL") {
-        let gross, tax, netT;
+        const ndB = ordNondeductibleBasis(st);
+        const txRatio = Number(st.val) > 0.005
+          ? Math.max(0.0, Math.min(1.0, (Number(st.val) - ndB) / Number(st.val)))
+          : 1.0;
+        const maxD = capG * keepMult;
+        let dDist, tax, netT;
         if (useProg) {
-          gross = grossForNetOrdinary(stateMap, capG, remPreSurr, iso, dfl, false, null, earlyPen, true);
-          const ordRes = taxOrdinaryIncrement(stateMap, gross, iso, dfl, false, null, earlyPen, true, true);
+          dDist = grossForNetProRataOrdinary(stateMap, maxD, txRatio, remNet, iso, dfl, earlyPen);
+          const ordRes = taxOrdinaryIncrement(stateMap, dDist * txRatio, iso, dfl, false, null, earlyPen, true, true);
           tax = ordRes.tax;
-          netT = Math.max(0, gross - tax);
+          netT = Math.max(0, dDist - tax);
           rowLossShelt += ordRes.lossSheltered;
           rowTaxSav += ordRes.taxSaved;
         } else {
-          const nf = Math.max(0.01, 1.0 - (st.tax_rate || 0));
-          netT = Math.min(remPreSurr, capG * nf);
-          gross = netT / nf;
-          tax = gross - netT;
+          const nf = Math.max(0.01, 1.0 - (st.tax_rate || 0) * txRatio);
+          netT = Math.min(remNet, maxD * nf);
+          dDist = netT / nf;
+          tax = dDist - netT;
         }
-        const frac = st.val > 0.005 ? Math.min(1.0, gross / st.val) : 0.0;
+        const gross = Math.min(capG, dDist / keepMult);
+        const feeO = Math.max(0, gross - dDist);
+        const frac = Number(st.val) > 0.005 ? Math.min(1.0, gross / Number(st.val)) : 0.0;
         st.val = Math.max(0, st.val - gross);
-        st.costBasis = Math.max(0, st.costBasis * (1.0 - frac));
-        rowGross += gross; rowNet += netT; rowTax += tax;
+        st.costBasis = Math.max(0, Number(st.costBasis || 0) * (1.0 - frac));
+        st.nondeductibleBasis = Math.max(0, ndB * (1.0 - frac));
+        rowGross += gross; rowNet += netT; rowTax += tax; rowSurrFee += feeO;
       }
 
-      if (surrFeeRate > 1e-6 && rowGross > 0.005) {
-        const surrFee = Math.min(rowNet, rowGross * surrFeeRate);
-        rowNet = Math.max(0, rowNet - surrFee);
-        rowTax += surrFee;
-      }
       if (rowGross > 0.01 && recordStats) {
         recordSimBucketTapStats(st, iso, fullLbl, rowGross, rowNet, rowTax, 0, rowLossShelt, rowTaxSav);
       }
-      return { grossSold: rowGross, netProceeds: rowNet, taxPaid: rowTax, lossHarvested: 0, lossSheltered: rowLossShelt, taxSaved: rowTaxSav };
+      return { grossSold: rowGross, netProceeds: rowNet, taxPaid: rowTax, surrenderFeePaid: rowSurrFee, lossHarvested: 0, lossSheltered: rowLossShelt, taxSaved: rowTaxSav };
     }
 
     const _SIM_PRETAX_WRAPPERS = new Set(["TRAD_IRA", "401K", "TRAD_401K", "SEP_IRA", "SIMPLE_IRA", "403B"]);
-    function stepSimMonth(stateMap, iso, fullLbl, gMonthlyRate, ngMonthlyRate, targetNetBurn, recordStats, customOrder = null, assetMonthlyRates = null, deflator = 1.0, ssnGrossMo = null, maturedRollRatePct = null) {
+    function stepSimMonth(stateMap, iso, fullLbl, gMonthlyRate, ngMonthlyRate, targetNetBurn, recordStats, customOrder = null, assetMonthlyRates = null, deflator = 1.0, ssnGrossMo = null, maturedRollRatePct = null, includeScheduledActionsOverride = null) {
       let growthGain = 0;
       const ym = iso.slice(0, 7);
       const dfl = deflator > 0 ? deflator : 1.0;
@@ -1481,12 +1777,14 @@
       const useProg = Boolean(tc && tc.progressive && iso);
       const ytd = useProg ? ensureTaxYtd(stateMap, iso, dfl) : null;
       const activeOrder = customOrder || simAssetOrder;
+      const effIncSched = includeScheduledActionsOverride == null ? simIncludeScheduledActions : Boolean(includeScheduledActionsOverride);
 
       const januaryOpening = iso.slice(5, 7) === "01"
         ? new Map(SIM_ASSETS.map(a => [a.id, stateMap[a.id]?.val || 0])) : null;
 
       // 1. Compound each active asset for 1 month
       let monthlyYieldTax = 0;
+      let vestTaxBump = 0;
       let totLossSheltered = 0;
       let totTaxSaved = 0;
       let vestedGrowthGain = 0;
@@ -1498,6 +1796,7 @@
         const matIsoA = a.maturity_iso;
         const hasTierRollover = Boolean(
           ratesMap && ratesMap[a.id] != null
+          && (!TODAY_ISO || String(matIsoA || "").slice(0, 10) > String(TODAY_ISO).slice(0, 10))
           && new Set((a.growth_evidence || []).filter(e => [1, 2, 3].includes(e.tier)).map(e => e.tier)).size > 1
         );
         const isMaturedFixed = Boolean(
@@ -1539,7 +1838,22 @@
                 if (useProg && ytd) {
                   const netRet = Number(tc.net_retention_rate || 0.50);
                   const grossVest = t.val / Math.max(0.25, netRet);
-                  ytd.agi_ord = Number(ytd.agi_ord) + grossVest;
+                  const isMfjV = Boolean(ytd.is_mfj);
+                  const curOrdV = Number(ytd.agi_ord);
+                  const curLtcgV = Number(ytd.ltcg);
+                  const curNiiV = Number(ytd.ord_nii || 0.0);
+                  const curStV = Number(ytd.state_agi || 0.0);
+                  const curOutV = Number(ytd.outside_ord || 0.0);
+                  if (curLtcgV > 0.005 || (curOrdV - curOutV) > 0.005) {
+                    const tAll0 = form1040TotalTax(curOrdV, curLtcgV, curNiiV, curStV, tc, dfl, isMfjV);
+                    const tAll1 = form1040TotalTax(curOrdV + grossVest, curLtcgV, curNiiV, curStV + grossVest, tc, dfl, isMfjV);
+                    const tOut0 = form1040TotalTax(curOutV, 0.0, 0.0, curOutV, tc, dfl, isMfjV);
+                    const tOut1 = form1040TotalTax(curOutV + grossVest, 0.0, 0.0, curOutV + grossVest, tc, dfl, isMfjV);
+                    vestTaxBump += Math.max(0.0, (tAll1 - tAll0) - (tOut1 - tOut0));
+                  }
+                  ytd.agi_ord = curOrdV + grossVest;
+                  ytd.state_agi = curStV + grossVest;
+                  ytd.outside_ord = curOutV + grossVest;
                   ytd.vest_ord = Number(ytd.vest_ord || 0.0) + grossVest;
                 }
               }
@@ -1624,25 +1938,28 @@
             if (st.val <= 0.005) continue;
             const gross = Math.min(remaining, st.val);
             const frac = Math.min(1.0, gross / st.val);
-            let tax;
+            const ndBR = ordNondeductibleBasis(st);
+            const rmdTxRatio = Math.max(0.0, Math.min(1.0, (Number(st.val) - ndBR) / Number(st.val)));
+            let tax, rmdShelt = 0.0, rmdTsav = 0.0;
             if (useProg) {
-              const ordR = taxOrdinaryIncrement(stateMap, gross, iso, dfl, false, null, 0.0, true, true);
+              const ordR = taxOrdinaryIncrement(stateMap, gross * rmdTxRatio, iso, dfl, false, null, 0.0, true, true);
               tax = ordR.tax;
-              totLossSheltered += ordR.lossSheltered;
-              totTaxSaved += ordR.taxSaved;
-              if (ytd) ytd.rmd_ord = Number(ytd.rmd_ord || 0.0) + Math.max(0.0, gross - ordR.lossSheltered);
+              rmdShelt = ordR.lossSheltered;
+              rmdTsav = ordR.taxSaved;
+              totLossSheltered += rmdShelt;
+              totTaxSaved += rmdTsav;
+              if (ytd) ytd.rmd_ord = Number(ytd.rmd_ord || 0.0) + Math.max(0.0, gross * rmdTxRatio - rmdShelt);
             } else {
-              tax = gross * (st.tax_rate || 0);
+              tax = gross * rmdTxRatio * (st.tax_rate || 0);
             }
             const net = Math.max(0, gross - tax);
             st.val = Math.max(0, st.val - gross);
             st.costBasis = Math.max(0, st.costBasis * (1.0 - frac));
+            st.nondeductibleBasis = Math.max(0, ndBR * (1.0 - frac));
             remaining -= gross;
             rmdGross += gross; rmdTax += tax; rmdNet += net;
             if (recordStats) {
-              if (!st.firstTappedLbl) { st.firstTappedLbl = fullLbl; st.firstTappedIso = iso; }
-              st.lastTappedLbl = fullLbl; st.lastTappedIso = iso;
-              st.totalGrossSold += gross; st.totalTaxPaid += tax;
+              recordSimBucketTapStats(st, iso, fullLbl, gross, net, tax, 0.0, rmdShelt, rmdTsav);
             }
           }
         }
@@ -1668,6 +1985,10 @@
             const calMoW = parseInt(iso.slice(5, 7), 10);
             activeW.forEach(w => {
               const attainedAgeW = curYrW - Number(w.birth_year);
+              let remPlanCatchup = (attainedAgeW >= 60 && attainedAgeW <= 63)
+                ? IRS_SUPER_CATCHUP_60_63_USD
+                : (attainedAgeW >= 50 ? IRS_CATCHUP_50_USD : 0.0);
+              let remIraCatchup = attainedAgeW >= 50 ? IRS_IRA_CATCHUP_50_USD : 0.0;
               (w.contributions || []).forEach(crow => {
                 const pacingMode = String(crow.pacing || "monthly");
                 const paceMult = pacingMode === "q1_frontloaded"
@@ -1675,9 +1996,19 @@
                   : (1.0 / 12.0);
                 if (paceMult <= 0.0) return;
                 const empBase = Number(crow.employee_annual || 0);
-                const catchupW = crow.age_50_catchup
-                  ? ((attainedAgeW >= 60 && attainedAgeW <= 63) ? IRS_SUPER_CATCHUP_60_63_USD : (attainedAgeW >= 50 ? IRS_CATCHUP_50_USD : 0.0))
-                  : 0.0;
+                const tStW = crow.target_asset_id ? stateMap[crow.target_asset_id] : null;
+                const tValidW = Boolean(tStW && !tStW.is_unvested_goog && !isSimBucketLocked(tStW, iso));
+                let catchupW = 0.0;
+                if (tValidW && crow.age_50_catchup) {
+                  const tWrapW = String(tStW.tax_wrapper || "").toUpperCase();
+                  if (tWrapW === "TRAD_IRA" || tWrapW === "ROTH_IRA") {
+                    catchupW = remIraCatchup;
+                    remIraCatchup = 0.0;
+                  } else {
+                    catchupW = remPlanCatchup;
+                    remPlanCatchup = 0.0;
+                  }
+                }
                 const empTot = empBase + catchupW;
                 if (empTot > 0.0) {
                   const empMo = (empTot * dfl) * paceMult;
@@ -1707,8 +2038,9 @@
       if (ssnGrossMo !== null && ssnGrossMo !== undefined) {
         if (ssnGrossMo > 0.005) {
           if (useProg) {
+            if (ytd) ytd.ssn_gross_ytd = Number(ytd.ssn_gross_ytd || 0.0) + ssnGrossMo;
             let estJanDraw = 0.0;
-            if (iso.slice(5, 7) === "01") {
+            if (!ytd || Number(ytd.sim_months_completed || 0) === 0) {
               const estMoGap = Math.max(0.0, targetNetBurn - ssnGrossMo);
               const estAnnGap = Math.max(0.0, 12.0 * estMoGap - rmdNet);
               if (estAnnGap > 0.005) {
@@ -1719,7 +2051,8 @@
                   if (isSimBucketLocked(stL, iso)) continue;
                   const tmL = stL.tax_model;
                   if (tmL === "ORDINARY_FULL") {
-                    estJanDraw = estAnnGap;
+                    const ndL = ordNondeductibleBasis(stL);
+                    estJanDraw = estAnnGap * Math.max(0.0, Math.min(1.0, (stL.val - ndL) / stL.val));
                   } else if (tmL === "ANNUITY_LIFO" && stL.val > stL.costBasis + 0.005) {
                     estJanDraw = Math.min(estAnnGap, stL.val - stL.costBasis);
                   } else if (tmL !== "TAX_FREE" && tmL !== "CASH" && tmL !== "MUNI") {
@@ -1746,6 +2079,7 @@
       let totTaxPaid = 0;
       let totLossHarvested = 0;
       let extraAutoWithdrawNet = 0;
+      let lumpAutoWithdrawNet = 0;
       let schedWithdrawNom = 0;
       let schedWithdrawReal = 0;
       let schedDepositNom = 0;
@@ -1770,7 +2104,8 @@
         });
       };
 
-      if (simIncludeScheduledActions && Array.isArray(simScheduledActions) && simScheduledActions.length > 0) {
+      if (effIncSched && Array.isArray(simScheduledActions) && simScheduledActions.length > 0) {
+        const vestedAnyThisMonth = Object.values(vestedByAsset).some(v => Number(v) > 0.005);
         for (let idx = 0; idx < simScheduledActions.length; idx++) {
           const act = simScheduledActions[idx];
           const actType = act.type || "withdrawal";
@@ -1778,7 +2113,8 @@
           const fromId = String(act.from_asset_id || "");
           const toId = String(act.to_asset_id || "");
           const vestAmt = vestedByAsset[fromId] || 0.0;
-          if (!actionTriggersInYm(act, ym, vestAmt > 0.005)) continue;
+          const vestTrig = (!fromId || fromId === "auto") ? vestedAnyThisMonth : (vestAmt > 0.005);
+          if (!actionTriggersInYm(act, ym, vestTrig)) continue;
 
           if (actType === "deposit") {
             const toSt = stateMap[toId];
@@ -1787,7 +2123,7 @@
             if (rawAmt <= 0) continue;
             const nomAmt = act.dollar_mode === "nominal" ? rawAmt : rawAmt * dfl;
             const todayAmt = nomAmt / dfl;
-            if (Array.isArray(toSt.tranches) && toSt.tax_model === "LTCG_TRANCHES") {
+            if (Array.isArray(toSt.tranches) && (toSt.tax_model === "LTCG_TRANCHES" || toSt.tranches.length > 0)) {
               toSt.tranches.push({ vestIso: iso, shares: 0, vested: true, val: nomAmt, costBasis: nomAmt });
               toSt.val = toSt.tranches.reduce((s, t) => s + t.val, 0);
               toSt.costBasis = toSt.tranches.reduce((s, t) => s + t.costBasis, 0);
@@ -1832,17 +2168,28 @@
                 _inheritRolloverOwnerMeta(fromSt, toSt);
                 const fracMv = Math.min(1.0, grossMoved / fromSt.val);
                 const basisMv = fromSt.costBasis * fracMv;
+                const ndFrom = ordNondeductibleBasis(fromSt);
+                const ndMv = ndFrom * fracMv;
                 fromSt.val = Math.max(0, fromSt.val - grossMoved);
                 fromSt.costBasis = Math.max(0, fromSt.costBasis - basisMv);
                 toSt.val += grossMoved;
                 toSt.costBasis += basisMv;
+                if (fromTm === "ORDINARY_FULL" && (ndFrom > 0.0 || toSt.nondeductibleBasis !== undefined)) {
+                  fromSt.nondeductibleBasis = Math.max(0, ndFrom - ndMv);
+                  toSt.nondeductibleBasis = ordNondeductibleBasis(toSt) + ndMv;
+                }
                 if (recordStats) recordSimBucketTapStats(fromSt, iso, fullLbl, grossMoved, grossMoved, 0, 0, 0, 0);
                 schedTransferNom += grossMoved;
                 actionEvents.push({ ...act, rowNum: idx + 1, ym, nomAmt: grossMoved, todayAmt: grossMoved / dfl, netAmt: grossMoved, taxPaid: 0 });
               }
               continue;
             }
+            const ordBTr = (useProg && ytd) ? Number(ytd.agi_ord) : 0.0;
+            const ltcgBTr = (useProg && ytd) ? Number(ytd.ltcg) : 0.0;
             const liq = liquidateGrossFromBucket(fromSt, grossTarget, stateMap, iso, fullLbl, recordStats, newlyYmArg, dfl, isRothConv);
+            if (useProg && ytd && cad !== "monthly") {
+              ytd.lump_non_ssn_ytd = Number(ytd.lump_non_ssn_ytd || 0.0) + Math.max(0.0, (Number(ytd.agi_ord) - ordBTr) + (Number(ytd.ltcg) - ltcgBTr));
+            }
             if (isRothConv && act.pay_tax_from_proceeds !== false && useProg && ownerIsPre59Half(fromSt, stateMap, iso) && liq.taxPaid > 0.005) {
               const penWh = Math.min(liq.netProceeds, liq.taxPaid * 0.10);
               liq.taxPaid += penWh;
@@ -1855,7 +2202,7 @@
             if (liq.grossSold > 0.01) {
               _inheritRolloverOwnerMeta(fromSt, toSt);
               const netIn = liq.netProceeds;
-              if (Array.isArray(toSt.tranches) && toSt.tax_model === "LTCG_TRANCHES") {
+              if (Array.isArray(toSt.tranches) && (toSt.tax_model === "LTCG_TRANCHES" || toSt.tranches.length > 0)) {
                 toSt.tranches.push({ vestIso: iso, shares: 0, vested: true, val: netIn, costBasis: netIn });
                 toSt.val = toSt.tranches.reduce((s, t) => s + t.val, 0);
                 toSt.costBasis = toSt.tranches.reduce((s, t) => s + t.costBasis, 0);
@@ -1873,15 +2220,55 @@
               actionEvents.push({ ...act, rowNum: idx + 1, ym, nomAmt: liq.grossSold, todayAmt: liq.grossSold / dfl, netAmt: netIn, taxPaid: liq.taxPaid });
             }
           } else {
-            let nomAmt = 0;
-            if (act.amount_mode === "pct_of_source" && fromId && fromId !== "auto") {
-              const srcSt = stateMap[fromId];
-              const srcVal = (srcSt && !isSimBucketLocked(srcSt, iso)) ? srcSt.val : 0;
-              nomAmt = srcVal * ((Number(act.amount) || 0) / 100.0);
-            } else {
-              const rawAmt = Number(act.amount) || 0;
-              nomAmt = act.dollar_mode === "nominal" ? rawAmt : rawAmt * dfl;
+            if (act.amount_mode === "pct_of_source") {
+              const pctW = Math.max(0.0, Math.min(100.0, Number(act.amount) || 0.0)) / 100.0;
+              if (pctW <= 1e-6) continue;
+              const targetIdsW = (fromId && fromId !== "auto") ? [fromId] : [...activeOrder];
+              let gotNet = 0.0, directTax = 0.0, grossSoldW = 0.0;
+              const ordBPw = (useProg && ytd) ? Number(ytd.agi_ord) : 0.0;
+              const ltcgBPw = (useProg && ytd) ? Number(ytd.ltcg) : 0.0;
+              for (let ti = 0; ti < targetIdsW.length; ti++) {
+                const srcIdW = targetIdsW[ti];
+                const srcSt = stateMap[srcIdW];
+                if (!srcSt || (srcSt.is_unvested_goog && !simIncludeUnvested) || isSimBucketLocked(srcSt, iso)) continue;
+                let availW = 0.0, newlyYmW = null;
+                if (cad === "on_vest") {
+                  availW = vestedByAsset[srcIdW] || 0.0;
+                  newlyYmW = ym;
+                } else if (srcSt.is_unvested_goog && Array.isArray(srcSt.tranches)) {
+                  availW = srcSt.tranches.filter(t => t.vested).reduce((s, t) => s + t.val, 0.0);
+                } else {
+                  availW = Number(srcSt.val || 0.0);
+                }
+                const grossReqW = availW * pctW;
+                if (grossReqW <= 0.005) continue;
+                const liq = liquidateGrossFromBucket(srcSt, grossReqW, stateMap, iso, fullLbl, recordStats, newlyYmW, dfl);
+                if (liq.grossSold > 0.01) {
+                  grossSoldW += liq.grossSold;
+                  gotNet += liq.netProceeds;
+                  directTax += liq.taxPaid;
+                  totGrossSold += liq.grossSold;
+                  totNetProceeds += liq.netProceeds;
+                  totTaxPaid += liq.taxPaid;
+                  totLossHarvested += liq.lossHarvested;
+                  totLossSheltered += liq.lossSheltered;
+                  totTaxSaved += liq.taxSaved;
+                  pushSaleRow(srcSt, liq);
+                }
+              }
+              if (useProg && ytd && cad !== "monthly") {
+                ytd.lump_non_ssn_ytd = Number(ytd.lump_non_ssn_ytd || 0.0) + Math.max(0.0, (Number(ytd.agi_ord) - ordBPw) + (Number(ytd.ltcg) - ltcgBPw));
+              }
+              if (grossSoldW <= 0.005) continue;
+              const nomAmt = gotNet;
+              const todayAmt = nomAmt / dfl;
+              schedWithdrawNom += nomAmt;
+              schedWithdrawReal += todayAmt;
+              actionEvents.push({ ...act, rowNum: idx + 1, ym, nomAmt, grossAmt: grossSoldW, todayAmt, netAmt: gotNet, taxPaid: directTax });
+              continue;
             }
+            const rawAmt = Number(act.amount) || 0;
+            const nomAmt = act.dollar_mode === "nominal" ? rawAmt : rawAmt * dfl;
             if (nomAmt <= 0.005) continue;
             const todayAmt = nomAmt / dfl;
             schedWithdrawNom += nomAmt;
@@ -1891,7 +2278,12 @@
             if (fromId && fromId !== "auto") {
               const srcSt = stateMap[fromId];
               if (srcSt && !(srcSt.is_unvested_goog && !simIncludeUnvested) && !isSimBucketLocked(srcSt, iso)) {
+                const ordBW = (useProg && ytd) ? Number(ytd.agi_ord) : 0.0;
+                const ltcgBW = (useProg && ytd) ? Number(ytd.ltcg) : 0.0;
                 const liq = liquidateNetFromBucket(srcSt, nomAmt, stateMap, iso, fullLbl, recordStats, dfl);
+                if (useProg && ytd && cad !== "monthly") {
+                  ytd.lump_non_ssn_ytd = Number(ytd.lump_non_ssn_ytd || 0.0) + Math.max(0.0, (Number(ytd.agi_ord) - ordBW) + (Number(ytd.ltcg) - ltcgBW));
+                }
                 gotNet = liq.netProceeds;
                 directTax = liq.taxPaid;
                 totGrossSold += liq.grossSold;
@@ -1902,11 +2294,14 @@
                 totTaxSaved += liq.taxSaved;
                 pushSaleRow(srcSt, liq);
               }
-              if (act.amount_mode !== "pct_of_source" && nomAmt - gotNet > 0.005) {
-                extraAutoWithdrawNet += (nomAmt - gotNet);
+              if (nomAmt - gotNet > 0.005) {
+                const remWNeed = nomAmt - gotNet;
+                extraAutoWithdrawNet += remWNeed;
+                if (cad !== "monthly") lumpAutoWithdrawNet += remWNeed;
               }
             } else {
               extraAutoWithdrawNet += nomAmt;
+              if (cad !== "monthly") lumpAutoWithdrawNet += nomAmt;
             }
             actionEvents.push({ ...act, rowNum: idx + 1, ym, nomAmt, todayAmt, netAmt: gotNet, taxPaid: directTax });
           }
@@ -1921,6 +2316,8 @@
       let remNetNeeded = effectiveTargetNetBurn - rmdUsedForBurn;
       totNetProceeds += rmdUsedForBurn;
       const rmdSurplus = rmdNet - rmdUsedForBurn;
+      const ordBS2 = (useProg && ytd) ? Number(ytd.agi_ord) : 0.0;
+      const ltcgBS2 = (useProg && ytd) ? Number(ytd.ltcg) : 0.0;
       if (rmdSurplus > 0.005) {
         let cashA = SIM_ASSETS.find(a => stateMap[a.id] && a.tax_model === "CASH" && String(a.tax_wrapper || "TAXABLE").toUpperCase() === "TAXABLE");
         if (!cashA) {
@@ -1928,7 +2325,7 @@
         }
         if (cashA && stateMap[cashA.id]) {
           const cSt = stateMap[cashA.id];
-          if (Array.isArray(cSt.tranches) && cSt.tranches.length > 0 && cSt.tax_model === "LTCG_TRANCHES") {
+          if (Array.isArray(cSt.tranches) && (cSt.tax_model === "LTCG_TRANCHES" || cSt.tranches.length > 0)) {
             cSt.tranches.push({ vestIso: iso, shares: 0, vested: true, val: rmdSurplus, costBasis: rmdSurplus });
             cSt.val = cSt.tranches.reduce((s, t) => s + t.val, 0);
             cSt.costBasis = cSt.tranches.reduce((s, t) => s + t.costBasis, 0);
@@ -2041,6 +2438,70 @@
         }
       }
 
+      let unmetIrsTax = 0.0;
+      if (useProg && ytd) {
+        if (lumpAutoWithdrawNet > 0.005 && effectiveTargetNetBurn > 0.005) {
+          const dS2 = Math.max(0.0, (Number(ytd.agi_ord) - ordBS2) + (Number(ytd.ltcg) - ltcgBS2));
+          if (dS2 > 0.005) {
+            const lumpFracS2 = Math.min(1.0, lumpAutoWithdrawNet / effectiveTargetNetBurn);
+            ytd.lump_non_ssn_ytd = Number(ytd.lump_non_ssn_ytd || 0.0) + dS2 * lumpFracS2;
+          }
+        }
+        let pendingIrs = vestTaxBump;
+        const ssnGYtd = Number(ytd.ssn_gross_ytd || 0.0);
+        const ssnCapF = Number(tc.ssn_fed_cap ?? 0.85);
+        for (let irsPass = 0; irsPass < 2; irsPass++) {
+          if (ssnGYtd > 0.005) {
+            const isMfjS = Boolean(ytd.is_mfj);
+            const t1S = isMfjS ? 32000.0 : 25000.0;
+            const t2S = isMfjS ? 44000.0 : 34000.0;
+            const actNonSsn = Math.max(0.0, Number(ytd.agi_ord) - Number(ytd.ssn_taxable)) + Number(ytd.ltcg) + Number(ytd.muni_int || 0.0);
+            const actProv = actNonSsn + 0.5 * ssnGYtd;
+            let reqSsnTx = 0.0;
+            if (actProv <= t1S) {
+              reqSsnTx = 0.0;
+            } else if (actProv <= t2S) {
+              reqSsnTx = Math.min(0.5 * ssnGYtd, 0.5 * (actProv - t1S));
+            } else {
+              reqSsnTx = Math.min(0.85 * ssnGYtd, 0.5 * (t2S - t1S) + 0.85 * (actProv - t2S));
+            }
+            reqSsnTx = Math.min(ssnGYtd * ssnCapF, Math.max(0.0, reqSsnTx));
+            const ssnCuOrd = Math.max(0.0, reqSsnTx - Number(ytd.ssn_taxable));
+            if (ssnCuOrd > 0.005) {
+              ytd.ssn_taxable = Number(ytd.ssn_taxable) + ssnCuOrd;
+              const cuRes = taxOrdinaryIncrement(stateMap, ssnCuOrd, iso, dfl, false, 0.0, 0.0, false, true);
+              pendingIrs += cuRes.tax;
+            }
+          }
+          if (pendingIrs <= 0.005) break;
+          let remIrs = pendingIrs;
+          pendingIrs = 0.0;
+          for (let i = 0; i < activeOrder.length; i++) {
+            if (remIrs <= 0.005) break;
+            const st = stateMap[activeOrder[i]];
+            if (!st || st.val <= 0.005) continue;
+            if (st.is_unvested_goog && !simIncludeUnvested) continue;
+            if (isSimBucketLocked(st, iso)) continue;
+            const liqIrs = liquidateNetFromBucket(st, remIrs, stateMap, iso, fullLbl, recordStats, dfl);
+            if (liqIrs.grossSold > 0.01) {
+              const paidIrs = Math.min(remIrs, liqIrs.netProceeds);
+              remIrs -= paidIrs;
+              totGrossSold += liqIrs.grossSold;
+              totTaxPaid += paidIrs + liqIrs.taxPaid;
+              totLossHarvested += liqIrs.lossHarvested;
+              totLossSheltered += liqIrs.lossSheltered;
+              totTaxSaved += liqIrs.taxSaved;
+              pushSaleRow(st, { ...liqIrs, netProceeds: Math.max(0.0, liqIrs.netProceeds - paidIrs), taxPaid: liqIrs.taxPaid + paidIrs });
+            }
+          }
+          if (remIrs > 0.005) {
+            unmetIrsTax += remIrs;
+            break;
+          }
+        }
+        ytd.sim_months_completed = Number(ytd.sim_months_completed || 0) + 1;
+      }
+
       let monthlyVestedInflow = 0;
       for (const vid in vestedByAsset) {
         if (Object.prototype.hasOwnProperty.call(vestedByAsset, vid)) {
@@ -2053,7 +2514,7 @@
         monthlyVestedInflow,
         monthlyBurn: totNetProceeds,
         targetMonthlyBurn: targetNetBurn + schedWithdrawNom,
-        unmetNetBurn: Math.max(0, targetNetBurn + schedWithdrawNom - totNetProceeds),
+        unmetNetBurn: Math.max(0, targetNetBurn + schedWithdrawNom - totNetProceeds) + unmetIrsTax,
         monthlyTax: totTaxPaid + rmdTax + monthlyYieldTax,
         ssnTaxMo,
         ssnNetMo,
@@ -2169,8 +2630,10 @@
       const fra1 = (HAS_SECOND_INVESTOR && INV1) ? (INV1.fra_age != null ? Number(INV1.fra_age) : ssaFraForBirthYear(INV1.birth_year)) : 67.0;
       // DA2-05 / DA2-14 PARITY INVARIANT (lockstep with `compute_monthly_ssn_for_iso` in `simulator.py`):
       // Allow `monthIdx >= 0` for Bar 0 preview, and apply SSA §202(e)/(f) 100% survivor step-up when `mortality_age` is set.
-      const jMort = INV0 && INV0.mortality_age != null ? Number(INV0.mortality_age) : null;
-      const yMort = (HAS_SECOND_INVESTOR && INV1 && INV1.mortality_age != null) ? Number(INV1.mortality_age) : null;
+      const jRawMort = INV0 ? (INV0.mortality_age ?? INV0.ssn_mortality_age) : null;
+      const yRawMort = (HAS_SECOND_INVESTOR && INV1) ? (INV1.mortality_age ?? INV1.ssn_mortality_age) : null;
+      const jMort = jRawMort != null ? Number(jRawMort) : null;
+      const yMort = yRawMort != null ? Number(yRawMort) : null;
       const jAlive = jMort == null || jAge < jMort;
       const yAlive = Boolean(HAS_SECOND_INVESTOR && (yMort == null || yAge < yMort));
       const jActive = monthIdx >= 0 && jAge >= jClaimAge && jAlive;
@@ -2179,19 +2642,27 @@
       const yMult = HAS_SECOND_INVESTOR ? ssaClaimMultiplier(yClaimAge, fra1) : 0;
       const jOwnReal = SSN_INV0_PIA_2026 * jMult;
       const yOwnReal = HAS_SECOND_INVESTOR ? (SSN_INV1_PIA_2026 * yMult) : 0;
+      const jSurvAge = (jMort != null && jMort < jClaimAge) ? Math.min(Number(jClaimAge), Math.max(fra0, jMort)) : Number(jClaimAge);
+      const ySurvAge = (yMort != null && yMort < yClaimAge) ? Math.min(Number(yClaimAge), Math.max(fra1, yMort)) : Number(yClaimAge);
+      const jSurvRefReal = SSN_INV0_PIA_2026 * ssaClaimMultiplier(jSurvAge, fra0);
+      const ySurvRefReal = HAS_SECOND_INVESTOR ? (SSN_INV1_PIA_2026 * ssaClaimMultiplier(ySurvAge, fra1)) : 0;
       let jRealMo = jActive ? jOwnReal : 0;
       let yRealMo = yActive ? yOwnReal : 0;
       // DA-C07: SSA §202(b) Spousal Top-Up Floor when both spouses are alive & claiming and one PIA < 50% of the other
       if (jActive && yActive) {
         if (SSN_INV0_PIA_2026 > 0 && 0.5 * SSN_INV0_PIA_2026 > SSN_INV1_PIA_2026) {
-          yRealMo += (0.5 * SSN_INV0_PIA_2026 - SSN_INV1_PIA_2026) * ssaSpousalMultiplier(yClaimAge, fra1);
+          const jClaimInYAge = Number(jClaimAge) + (Number(INV0.birth_year) - Number(INV1.birth_year)) + (Number(INV0.birth_month) - Number(INV1.birth_month)) / 12.0;
+          const spAge1 = Math.max(Number(yClaimAge), jClaimInYAge);
+          yRealMo += (0.5 * SSN_INV0_PIA_2026 - SSN_INV1_PIA_2026) * ssaSpousalMultiplier(spAge1, fra1);
         } else if (SSN_INV1_PIA_2026 > 0 && 0.5 * SSN_INV1_PIA_2026 > SSN_INV0_PIA_2026) {
-          jRealMo += (0.5 * SSN_INV1_PIA_2026 - SSN_INV0_PIA_2026) * ssaSpousalMultiplier(jClaimAge, fra0);
+          const yClaimInJAge = Number(yClaimAge) + (Number(INV1.birth_year) - Number(INV0.birth_year)) + (Number(INV1.birth_month) - Number(INV0.birth_month)) / 12.0;
+          const spAge0 = Math.max(Number(jClaimAge), yClaimInJAge);
+          jRealMo += (0.5 * SSN_INV1_PIA_2026 - SSN_INV0_PIA_2026) * ssaSpousalMultiplier(spAge0, fra0);
         }
       } else if (jActive && HAS_SECOND_INVESTOR && !yAlive) {
-        jRealMo = Math.max(jRealMo, yOwnReal);
+        jRealMo = Math.max(jRealMo, ySurvRefReal);
       } else if (yActive && !jAlive) {
-        yRealMo = Math.max(yRealMo, jOwnReal);
+        yRealMo = Math.max(yRealMo, jSurvRefReal);
       }
       const jNomMo = jRealMo * colaDeflator;
       const yNomMo = yRealMo * colaDeflator;
@@ -2435,6 +2906,8 @@
           ...a,
           current_value: Math.round((Number(a.current_value) || 0) * hMult * 100) / 100,
           cost_basis: a.cost_basis != null ? Math.round(Number(a.cost_basis) * hMult * 100) / 100 : a.cost_basis,
+          nondeductible_basis: a.nondeductible_basis != null ? Math.round(Number(a.nondeductible_basis) * hMult * 100) / 100 : a.nondeductible_basis,
+          after_tax_basis: a.after_tax_basis != null ? Math.round(Number(a.after_tax_basis) * hMult * 100) / 100 : a.after_tax_basis,
           shares: a.shares != null ? Math.round(Number(a.shares) * hMult * 1e6) / 1e6 : a.shares,
           surrender_value: a.surrender_value != null ? Math.round(Number(a.surrender_value) * hMult * 100) / 100 : a.surrender_value,
           tranches: cloneTrs.map(t => ({
@@ -3077,7 +3550,7 @@
       const startYear = parseInt(TODAY_ISO.slice(0, 4), 10) || 2026;
       const startMonth0 = (parseInt(TODAY_ISO.slice(5, 7), 10) || 11) - 1;
       const minAbs = startYear * 12 + startMonth0 + 1;
-      const maxAbs = startYear * 12 + startMonth0 + SIM_TOTAL_MONTHS;
+      const maxAbs = startYear * 12 + startMonth0 + 1200;
 
       const resolveYm = (rawVal, person, age, defaultAbs = null) => {
         const s = String(rawVal || "").trim().toLowerCase();
@@ -3144,6 +3617,7 @@
         };
         if (it.person) entry.person = String(it.person);
         if (it.age != null) entry.age = Number(it.age);
+        if (it.pay_tax_from_proceeds != null) entry.pay_tax_from_proceeds = Boolean(it.pay_tax_from_proceeds);
         cleaned.push(entry);
       });
 
@@ -3814,7 +4288,7 @@
         if (m === 0) {
           // Dry-run 1-month preview on a cloned state so Bar 0 displays Today's starting balances + Month 1 cashflow preview
           const previewMap = cloneSimAssetState();
-          stepRes = stepSimMonth(previewMap, iso, fullLbl, 0.0, 0.0, rawTargetNetBurn, false, ordForM, ratesForM, deflator, ssnGrossMo);
+          stepRes = stepSimMonth(previewMap, iso, fullLbl, 0.0, 0.0, rawTargetNetBurn, false, ordForM, ratesForM, deflator, ssnGrossMo, null, false);
         } else {
           stepRes = stepSimMonth(stateMap, iso, fullLbl, 0.0, 0.0, rawTargetNetBurn, true, ordForM, ratesForM, deflator, ssnGrossMo);
           cumGross += stepRes.monthlyGrossSold;
@@ -3933,6 +4407,7 @@
       let solvencyDepleted = depletedAtBar;
       if (!solvencyDepleted) {
         const extMap = {
+          _hasSimState: Boolean(stateMap._hasSimState),
           _lossCarryforward: stateMap._lossCarryforward || 0,
           _totalLossHarvested: stateMap._totalLossHarvested || 0,
           _totalLossUsed: stateMap._totalLossUsed || 0,
@@ -3959,10 +4434,12 @@
           const deflatorExt = Math.pow(1.0 + infMonthlyRate, m);
           const annualBurnAtM = simAnnualBurn * deflatorExt;
           const ssnExtGross = simIncludeSSN ? (computeMonthlySsnForIso(iso, m).totNomGross || 0) : 0.0;
+          const ratesForExt = stressProf ? getStressRates(m) : adjustYear(baseRates, Math.floor((m - 1) / 12));
+          const ordForExt = (simBearShield && stressProf && m >= ddStartM && m <= bsEndIncl) ? bearOrder : null;
           // DA2-09 / DA2-19 PARITY INVARIANT (lockstep with `run_simulation` months 481..1200 in `simulator.py`):
-          // `stepSimMonth` honors global `simIncludeScheduledActions` / `simScheduledActions` across years 41–100,
-          // and flags cashflow insolvency if either `sums.totalVal <= 1.0` or `stepExt.unmetNetBurn > 1.0`.
-          const stepExt = stepSimMonth(extMap, iso, fullLbl, 0.0, 0.0, annualBurnAtM / 12.0, false, null, adjustYear(baseRates, Math.floor((m - 1) / 12)), deflatorExt, ssnExtGross);
+          // `stepSimMonth` honors global `simIncludeScheduledActions` / `simScheduledActions`, `stressProf`, and `bearOrder`
+          // across years 41–100, and flags cashflow insolvency if either `sums.totalVal <= 1.0` or `stepExt.unmetNetBurn > 1.0`.
+          const stepExt = stepSimMonth(extMap, iso, fullLbl, 0.0, 0.0, annualBurnAtM / 12.0, false, ordForExt, ratesForExt, deflatorExt, ssnExtGross);
           const sums = summarizeSimStateBuckets(extMap);
           if (sums.totalVal <= 1.0 || (stepExt.unmetNetBurn || 0) > 1.0) {
             solvencyDepleted = { monthIdx: m, iso, fullLbl, years: (m / 12.0).toFixed(1), yearsNum: m / 12.0 };
@@ -4448,14 +4925,19 @@
       function tier(aid) {
         const a = byId[aid] || {};
         const tm = a.tax_model;
-        const tw = a.tax_wrapper;
-        const rc = a.default_risk_class || "";
+        const tw = String(a.tax_wrapper || "").toUpperCase();
+        const rc = a.id ? resolveSimAssetForecast(a).risk_class : (a.default_risk_class || "");
         if (tm === "CASH") return 0;
         if (tm === "MUNI") return 1;
-        if (tm === "ANNUITY_LIFO" || (a.rate_model === "fixed" && tw !== "TRAD_IRA") || rc === "cash_fixed" || rc === "fixed_income") {
-          return tw !== "TRAD_IRA" ? 2 : 4;
-        }
         if (tw === "ROTH_IRA" || tm === "TAX_FREE") return 5;
+        if (_SIM_PRETAX_WRAPPERS.has(tw) || tm === "ORDINARY_FULL") return 4;
+        const isDefensive = (
+          a.rate_model === "fixed"
+          || rc === "cash_fixed"
+          || rc === "fixed_income"
+          || (tm === "ANNUITY_LIFO" && (rc === "cash_fixed" || rc === "fixed_income" || rc === "hybrid_buffered"))
+        );
+        if (isDefensive) return 2;
         return 3;
       }
       return [...ord].sort((a, b) => (tier(a) - tier(b)) || ((pos[a] ?? 999) - (pos[b] ?? 999)));
@@ -4564,12 +5046,16 @@
     function embeddedTaxLiability(st, a, stateMap = null) {
       const rate = a.tax_rate || 0;
       const val = st.val || 0;
-      const basis = st.costBasis || 0;
       const m = a.tax_model;
+      const basis = m === "ORDINARY_FULL"
+        ? ((st.nondeductibleBasis !== undefined || st.nondeductible_basis !== undefined || st.after_tax_basis !== undefined)
+            ? ordNondeductibleBasis(st)
+            : Math.max(0.0, Number(a.nondeductible_basis || a.after_tax_basis || 0.0)))
+        : (st.costBasis || 0);
       if (val <= 0 || m === "TAX_FREE" || m === "MUNI" || m === "CASH" || m === "LTCG_POOL" || m === "LTCG_TRANCHES" || m === "UNVESTED_GOOG") {
         return 0;
       }
-      const taxableAmt = m === "ORDINARY_FULL" ? val : Math.max(0, val - basis);
+      const taxableAmt = Math.max(0, val - basis);
       if (taxableAmt <= 0.005) return 0;
       const tc = stateMap && stateMap._taxCfg;
       if (tc && tc.progressive) {
@@ -4677,20 +5163,30 @@
         const rawMktVol = mcBroadEquityVolPct != null ? Number(mcBroadEquityVolPct) : 13.9;
         const rawCorr = Math.max(-0.999, Math.min(0.999, Number(mcSingleStockCorr ?? 0.52)));
         const zeroVolOpt = (rawSsVol <= 0.0 && rawMktVol <= 0.0);
+        let optRetModel = String(mcReturnModel || "normal").trim().toLowerCase();
         const defaultRhoOpt = {
           cash_fixed: 0.0, fixed_income: 0.20, hybrid_buffered: 0.75,
           broad_equity: 1.00, real_diversifier: 0.05, single_stock: 0.55, crypto_speculative: 0.45,
+        };
+        const defaultBetaOpt = {
+          broad_equity: 1.00, hybrid_buffered: 0.55, fixed_income: 0.30, real_diversifier: 0.05,
         };
         const defaultVolOpt = {
           cash_fixed: 0.0, fixed_income: 0.045, hybrid_buffered: 0.085,
           broad_equity: 0.140, real_diversifier: 0.150, single_stock: 0.360, crypto_speculative: 0.680,
         };
+        const optSsLogs = [];
+        const optMktLogs = [];
         const optSpecs = SIM_ASSETS.map(a => {
           const fc = resolveSimAssetForecast(a);
           const rc = fc.risk_class;
           const meanDec = fc.growth_pct / 100.0;
           const mLog = meanDec > -0.999 ? Math.log(1.0 + meanDec) : -6.9;
           const erDec = (fc.expense_ratio_pct || 0.0) / 100.0;
+          if (!(a.is_unvested_goog && !simIncludeUnvested)) {
+            if (rc === "single_stock") optSsLogs.push(mLog);
+            else if (rc === "broad_equity") optMktLogs.push(mLog);
+          }
           const rvol = a.realized_vol_pct;
           const cvol = (fc.vol_pct != null && Number.isFinite(Number(fc.vol_pct))) ? Number(fc.vol_pct) : null;
           let sdA = 0.0, rhoA = 0.0;
@@ -4716,6 +5212,25 @@
           const isDet = (rc === "cash_fixed") || (sdA <= 0.0);
           const cMkt = sdA * rhoA;
           const cOrth = sdA * Math.sqrt(Math.max(0.0, 1.0 - rhoA * rhoA));
+          let hKind = "mkt", hMult = 1.0;
+          if (rc === "cash_fixed" || sdA <= 0.0) {
+            hKind = "zero"; hMult = 0.0;
+          } else if (rc === "single_stock") {
+            hKind = "ss"; hMult = sdA > 1e-6 ? (sdA / 0.36) : 1.0;
+          } else if (rc === "crypto_speculative") {
+            hKind = "ss"; hMult = 1.65 * (sdA / 0.680);
+          } else if (rc === "broad_equity") {
+            hKind = "mkt";
+            const baseB = a.beta_spy != null ? Number(a.beta_spy) : 1.0;
+            const vSc = (cvol != null || rvol == null || fc.risk_overridden) ? (sdA / 0.140) : 1.0;
+            hMult = baseB * vSc;
+          } else {
+            hKind = "mkt";
+            const baseB = a.beta_spy != null ? Number(a.beta_spy) : (defaultBetaOpt[rc] ?? 1.0);
+            const defVr = defaultVolOpt[rc] ?? 0.140;
+            const vSc = (cvol != null && defVr > 1e-6) ? (sdA / defVr) : 1.0;
+            hMult = baseB * vSc;
+          }
           const rawSym = String(a.symbol || "").trim().toUpperCase();
           const pfk = Array.isArray(a.parent_forecast_keys) ? a.parent_forecast_keys : [];
           let sgrp;
@@ -4728,8 +5243,25 @@
           } else {
             sgrp = `ID:${a.id}`;
           }
-          return { id: a.id, meanDec, mLog, erDec, isDet, cMkt, cOrth, sgrp };
+          return { id: a.id, meanDec, mLog, erDec, isDet, cMkt, cOrth, hKind, hMult, sgrp };
         });
+
+        const optHistPairs = Array.isArray(window.MC_HIST_PAIRS) ? window.MC_HIST_PAIRS : [];
+        const optBlock = 52;
+        if (optRetModel === "historical" && optHistPairs.length <= optBlock) optRetModel = "normal";
+        let optMuG = 0.0, optMuB = 0.0;
+        if (optRetModel === "historical") {
+          const nhpO = optHistPairs.length;
+          const winO = nhpO - optBlock + 1;
+          for (let i = 0; i < nhpO; i++) {
+            const wO = Math.min(i + 1, optBlock, winO, nhpO - i) / winO;
+            optMuG += wO * Math.log1p(optHistPairs[i][0]);
+            optMuB += wO * Math.log1p(optHistPairs[i][1]);
+          }
+        }
+        const hasSsOptMc = optSsLogs.length > 0;
+        const ssMlogOpt = optSsLogs.length ? (optSsLogs.reduce((s, v) => s + v, 0.0) / optSsLogs.length) : Math.log(1.085);
+        const mktMlogOpt = optMktLogs.length ? (optMktLogs.reduce((s, v) => s + v, 0.0) / optMktLogs.length) : Math.log(1.085);
 
         const rngOpt = mcSeededRng(1);
         const nOptYrs = Math.ceil(msTargetIdx / 12);
@@ -4738,18 +5270,42 @@
           const yrRatesP = [];
           const yrBearP = [];
           for (let y = 0; y < nOptYrs; y++) {
-            const zM = rngOpt.gauss();
-            yrBearP.push(useBs && !zeroVolOpt && (zM < -0.50));
+            let zM = 0.0, fSsO = 0.0, fMkO = 0.0;
+            if (optRetModel === "historical") {
+              const stIdx = rngOpt.int(optHistPairs.length - optBlock + 1);
+              let lgO = 0.0, lbO = 0.0;
+              for (let k = stIdx; k < stIdx + optBlock; k++) {
+                lgO += Math.log(1.0 + optHistPairs[k][0]);
+                lbO += Math.log(1.0 + optHistPairs[k][1]);
+              }
+              fSsO = lgO - optMuG;
+              fMkO = lbO - optMuB;
+              yrBearP.push(
+                useBs && !zeroVolOpt && (
+                  (Math.exp(mktMlogOpt + fMkO) - 1.0) < -0.05
+                  || (hasSsOptMc && (Math.exp(ssMlogOpt + fSsO) - 1.0) < -0.10)
+                )
+              );
+            } else {
+              zM = rngOpt.gauss();
+              yrBearP.push(useBs && !zeroVolOpt && (zM < -0.50));
+            }
             const rmapY = {};
             const geps = {};
             for (let si = 0; si < optSpecs.length; si++) {
               const sp = optSpecs[si];
               let na;
-              if (sp.isDet) {
-                na = sp.meanDec - sp.erDec;
+              if (optRetModel === "historical") {
+                if (sp.hKind === "zero") na = sp.meanDec - sp.erDec;
+                else if (sp.hKind === "ss") na = (Math.exp(sp.mLog + sp.hMult * fSsO) - 1.0) - sp.erDec;
+                else na = (Math.exp(sp.mLog + sp.hMult * fMkO) - 1.0) - sp.erDec;
               } else {
-                if (!(sp.sgrp in geps)) geps[sp.sgrp] = rngOpt.gauss();
-                na = (Math.exp(sp.mLog + sp.cMkt * zM + sp.cOrth * geps[sp.sgrp]) - 1.0) - sp.erDec;
+                if (sp.isDet) {
+                  na = sp.meanDec - sp.erDec;
+                } else {
+                  if (!(sp.sgrp in geps)) geps[sp.sgrp] = rngOpt.gauss();
+                  na = (Math.exp(sp.mLog + sp.cMkt * zM + sp.cOrth * geps[sp.sgrp]) - 1.0) - sp.erDec;
+                }
               }
               rmapY[sp.id] = Math.pow(1.0 + Math.max(-0.9999, na), 1.0 / 12.0) - 1.0;
             }
@@ -4767,24 +5323,26 @@
           histLastYo = allYOpt[allYOpt.length - 1];
           const cmOpt = String(cohortCenterMode || "anchor").trim().toLowerCase();
           const imOpt = String(cohortInflationMode || "real_cpi").trim().toLowerCase();
-          const fromYo = Math.max(firstYo, Math.round(cohortStartFrom != null && cohortStartFrom >= 0 ? cohortStartFrom : firstYo));
-          const byYrRates = buildCohortAssetMonthlyRates(allYOpt, ydataOpt, cmOpt, fromYo, histLastYo, msTargetIdx, imOpt);
+          const imOptReal = imOpt === "real_cpi" || imOpt === "cpi";
+          const fromYo = Math.max(firstYo, Math.round(cohortStartFrom != null && Number(cohortStartFrom) >= 0 ? Number(cohortStartFrom) : firstYo));
+          const hasSsOptCoh = SIM_ASSETS.some(a => !(a.is_unvested_goog && !simIncludeUnvested) && resolveSimAssetForecast(a).risk_class === "single_stock");
+          const byYrRates = buildCohortAssetMonthlyRates(allYOpt, ydataOpt, cmOpt, fromYo, histLastYo, msTargetIdx, imOptReal ? "real_cpi" : "flat");
           for (const yk of allYOpt) {
             const rw = ydataOpt[yk];
             histOptCyRates[yk] = byYrRates[yk];
             histOptCyTbill[yk] = Number(rw.tbill_3m_pct ?? 3.5);
-            histOptCyInf[yk] = imOpt === "real_cpi"
+            histOptCyInf[yk] = imOptReal
               ? (Math.pow(1.0 + Number(rw.inflation_pct) / 100.0, 1.0 / 12.0) - 1.0)
               : infMonthlyRate;
             const spTp = Number(rw.sp_total_ret_pct ?? rw.sp_ret_pct);
             const ssP = Number(rw.single_stock_ret_pct ?? rw.goog_ret_pct ?? 0.0);
-            histOptCyBear[yk] = useBs && (spTp < -5.0 || Number(rw.sp_ret_pct) < -5.0 || ssP < -10.0);
+            histOptCyBear[yk] = useBs && (spTp < -5.0 || Number(rw.sp_ret_pct) < -5.0 || (hasSsOptCoh && ssP < -10.0));
           }
           for (let m = 1; m <= msTargetIdx; m++) {
             const isoM = monthlySchedule[m - 1].iso;
             histOptSsnBase.push(
               simIncludeSSN
-                ? (computeMonthlySsnForIso(isoM, m, ssnInv0ClaimAge, ssnInv1ClaimAge, imOpt === "real_cpi" ? 0.0 : ssnColaPct).totNomGross || 0.0)
+                ? (computeMonthlySsnForIso(isoM, m, ssnInv0ClaimAge, ssnInv1ClaimAge, imOptReal ? 0.0 : ssnColaPct).totNomGross || 0.0)
                 : 0.0
             );
           }
@@ -4832,7 +5390,7 @@
               yrBearP[yi - 1] ? bearCand : candidateOrder,
               yrRatesP[yi], sc.deflator, sc.ssnGross
             );
-            if (!depP && sres.targetMonthlyBurn > 1.0 && sres.monthlyBurn < sres.targetMonthlyBurn - 1.0) depP = true;
+            if (!depP && ((sres.unmetNetBurn || 0) > 1.0 || ((sres.monthlyGrossSold || 0) > 0.01 && _optSpendableTot(sm) <= 1.0))) depP = true;
           }
           if (!depP) survived++;
           const totV = _optSpendableTot(sm);
@@ -4857,12 +5415,14 @@
         const bearCand = ctx.useBs ? computeBearShieldOrder(candidateOrder) : candidateOrder;
         const cmOpt = ctx.cmOpt || String(cohortCenterMode || "anchor").trim().toLowerCase();
         const imOpt = String(cohortInflationMode || "real_cpi").trim().toLowerCase();
+        const imOptReal = imOpt === "real_cpi" || imOpt === "cpi";
         let survived = 0;
         const netVals = [];
         for (let ci = 0; ci < ctx.histOptCohorts.length; ci++) {
           const { yStart, runM } = ctx.histOptCohorts[ci];
           const sm = cloneSimAssetState();
           let dflC = 1.0;
+          let ssnHwmC = 1.0;
           let depC = false;
           let cyR = ctx.histOptCyRates[yStart];
           let cyI = ctx.histOptCyInf[yStart];
@@ -4877,15 +5437,16 @@
               cyTb = ctx.histOptCyTbill[hy] ?? 3.5;
             }
             dflC *= 1.0 + cyI;
+            if (dflC > ssnHwmC) ssnHwmC = dflC;
             const iso = ctx.monthlySchedule[m - 1].iso;
             const rawB = (simAnnualBurn * dflC) / 12.0;
-            const ssnG = imOpt === "real_cpi" ? (ctx.histOptSsnBase[m - 1] * dflC) : ctx.histOptSsnBase[m - 1];
+            const ssnG = imOptReal ? (ctx.histOptSsnBase[m - 1] * ssnHwmC) : ctx.histOptSsnBase[m - 1];
             const sres = stepSimMonth(
               sm, iso, "", 0.0, 0.0, rawB, false,
               cyB ? bearCand : candidateOrder,
               cyR, dflC, ssnG, cyTb
             );
-            if (!depC && sres.targetMonthlyBurn > 1.0 && sres.monthlyBurn < sres.targetMonthlyBurn - 1.0) depC = true;
+            if (!depC && ((sres.unmetNetBurn || 0) > 1.0 || ((sres.monthlyGrossSold || 0) > 0.01 && _optSpendableTot(sm) <= 1.0))) depC = true;
           }
           if (!depC) survived++;
           const totV = _optSpendableTot(sm);
@@ -5173,44 +5734,103 @@
       checkSaveDirtyState();
     }
 
-    function evaluateSimTaxEfficiency(candidateOrder) {
-      const adjustYear = buildYearRateAdjuster();
-      const baseRates = computeAssetMonthlyRates();
-      const infMonthlyRate = Math.pow(1.0 + simInflationPct / 100.0, 1.0 / 12.0) - 1.0;
-      const ddStartTax = computeDrawdownStartMonth(buildWorkPlanConfig(), TODAY_ISO, simAnnualBurn, infMonthlyRate);
-      const stressRes = buildStressMonthResolver(baseRates, adjustYear, ddStartTax);
-      const stressProf = stressRes.profile;
-      const getStressRates = stressRes.getRatesForMonth;
-      const bsEndIncl = stressProf ? (ddStartTax + stressProf.bear_shield_months - 1) : 0;
+    function evaluateSimTaxEfficiency(candidateOrder, optCtx = null) {
+      const ctx = optCtx || _buildOptimizerContext(SIM_TOTAL_MONTHS);
+      const isRealMode = simDollarMode === "real";
+      const bearOrder = ctx.useBs ? computeBearShieldOrder(candidateOrder) : candidateOrder;
 
-      const startYear = parseInt(TODAY_ISO.slice(0, 4), 10) || 2026;
-      const startMonth0 = (parseInt(TODAY_ISO.slice(5, 7), 10) || 11) - 1;
-      const startDay = parseInt(TODAY_ISO.slice(8, 10), 10) || 10;
+      if (ctx.mcOptPaths) {
+        const taxArr = [], grossArr = [], netArr = [], wealthArr = [], depArr = [];
+        for (let p = 0; p < ctx.mcOptPaths.length; p++) {
+          const { yrRatesP, yrBearP } = ctx.mcOptPaths[p];
+          const sm = cloneSimAssetState();
+          let cGross = 0, cTax = 0, cNet = 0, depM = SIM_TOTAL_MONTHS + 1;
+          for (let m = 1; m <= SIM_TOTAL_MONTHS; m++) {
+            const sc = ctx.monthlySchedule[m - 1];
+            const yi = Math.min(yrRatesP.length - 1, Math.floor((m - 1) / 12));
+            const res = stepSimMonth(
+              sm, sc.iso, "", 0.0, 0.0, sc.rawBurnMo, false,
+              (yi > 0 && yrBearP[yi - 1]) ? bearOrder : candidateOrder,
+              yrRatesP[yi], sc.deflator, sc.ssnGross
+            );
+            const disc = isRealMode ? (1.0 / sc.deflator) : 1.0;
+            cGross += ((res.monthlyGrossSold || 0) + ((res.ssnTaxMo || 0) > 0.005 ? (sc.ssnGross || 0) : 0)) * disc;
+            cTax += ((res.monthlyTax || 0) + (res.ssnTaxMo || 0)) * disc;
+            cNet += (res.monthlyBurn || 0) * disc;
+            if (depM > SIM_TOTAL_MONTHS && ((res.unmetNetBurn || 0) > 1.0 || ((res.monthlyGrossSold || 0) > 0.01 && _optSpendableTot(sm) <= 1.0))) depM = m;
+          }
+          const endTot = _optSpendableTot(sm);
+          const endDisc = isRealMode ? (1.0 / ctx.monthlySchedule[SIM_TOTAL_MONTHS - 1].deflator) : 1.0;
+          taxArr.push(cTax); grossArr.push(cGross); netArr.push(cNet); depArr.push(depM);
+          wealthArr.push(Math.max(0, (endTot - _optEmbeddedTot(sm, endTot)) * endDisc));
+        }
+        const med = arr => mcPercentile(arr.slice().sort((a, b) => a - b), 0.50);
+        const cumTax = med(taxArr), cumGross = med(grossArr), cumNet = med(netArr);
+        const terminalNetWealth = med(wealthArr), depMonth = Math.round(med(depArr));
+        const effTaxPct = cumGross > 0 ? (cumTax / cumGross) * 100.0 : 0.0;
+        return { cumTax, cumGross, cumNet, effTaxPct, terminalNetWealth, depMonth };
+      }
+
+      if (ctx.histOptCohorts && ctx.histOptCohorts.length > 0) {
+        const cmOpt = ctx.cmOpt || String(cohortCenterMode || "anchor").trim().toLowerCase();
+        const imOpt = String(cohortInflationMode || "real_cpi").trim().toLowerCase();
+        const imOptReal = imOpt === "real_cpi" || imOpt === "cpi";
+        const taxArr = [], grossArr = [], netArr = [], wealthArr = [], depArr = [];
+        for (let ci = 0; ci < ctx.histOptCohorts.length; ci++) {
+          const { yStart, runM } = ctx.histOptCohorts[ci];
+          const sm = cloneSimAssetState();
+          let dflC = 1.0, ssnHwmC = 1.0, cGross = 0, cTax = 0, cNet = 0, depM = SIM_TOTAL_MONTHS + 1;
+          let cyR = ctx.histOptCyRates[yStart], cyI = ctx.histOptCyInf[yStart], cyB = false, cyTb = ctx.histOptCyTbill[yStart] ?? 3.5;
+          for (let m = 1; m <= runM; m++) {
+            if ((m - 1) % 12 === 0) {
+              const hy = Math.min(ctx.histLastYo, yStart + Math.floor((m - 1) / 12));
+              cyR = cmOpt === "anchor" ? ctx.adjustYear(ctx.histOptCyRates[hy], hy - yStart) : ctx.histOptCyRates[hy];
+              cyI = ctx.histOptCyInf[hy];
+              cyB = hy > yStart && ctx.histOptCyBear[hy - 1];
+              cyTb = ctx.histOptCyTbill[hy] ?? 3.5;
+            }
+            dflC *= 1.0 + cyI;
+            if (dflC > ssnHwmC) ssnHwmC = dflC;
+            const iso = ctx.monthlySchedule[m - 1].iso;
+            const rawB = (simAnnualBurn * dflC) / 12.0;
+            const ssnG = imOptReal ? ((ctx.histOptSsnBase[m - 1] || 0) * ssnHwmC) : (ctx.histOptSsnBase[m - 1] || 0);
+            const res = stepSimMonth(sm, iso, "", 0.0, 0.0, rawB, false, cyB ? bearOrder : candidateOrder, cyR, dflC, ssnG, cyTb);
+            const disc = isRealMode ? (1.0 / dflC) : 1.0;
+            cGross += ((res.monthlyGrossSold || 0) + ((res.ssnTaxMo || 0) > 0.005 ? ssnG : 0)) * disc;
+            cTax += ((res.monthlyTax || 0) + (res.ssnTaxMo || 0)) * disc;
+            cNet += (res.monthlyBurn || 0) * disc;
+            if (depM > SIM_TOTAL_MONTHS && ((res.unmetNetBurn || 0) > 1.0 || ((res.monthlyGrossSold || 0) > 0.01 && _optSpendableTot(sm) <= 1.0))) depM = m;
+          }
+          const endTot = _optSpendableTot(sm);
+          const endDisc = isRealMode ? (1.0 / dflC) : 1.0;
+          taxArr.push(cTax); grossArr.push(cGross); netArr.push(cNet); depArr.push(depM);
+          wealthArr.push(Math.max(0, (endTot - _optEmbeddedTot(sm, endTot)) * endDisc));
+        }
+        const med = arr => mcPercentile(arr.slice().sort((a, b) => a - b), 0.50);
+        const cumTax = med(taxArr), cumGross = med(grossArr), cumNet = med(netArr);
+        const terminalNetWealth = med(wealthArr), depMonth = Math.round(med(depArr));
+        const effTaxPct = cumGross > 0 ? (cumTax / cumGross) * 100.0 : 0.0;
+        return { cumTax, cumGross, cumNet, effTaxPct, terminalNetWealth, depMonth };
+      }
 
       const stateMap = cloneSimAssetState();
       let cumGross = 0;
       let cumTax = 0;
       let cumNet = 0;
       let depMonth = SIM_TOTAL_MONTHS + 1;
-      const bearOrder = simBearShield ? computeBearShieldOrder(candidateOrder) : candidateOrder;
+      const ddStartTax = ctx.ddStartOpt || 1;
+      const bsEndIncl = ctx.stressProf ? (ddStartTax + ctx.stressProf.bear_shield_months - 1) : 0;
 
       for (let m = 1; m <= SIM_TOTAL_MONTHS; m++) {
-        const totMonthsFromEpoch = startYear * 12 + startMonth0 + m;
-        const yr = Math.floor(totMonthsFromEpoch / 12);
-        const mo0 = totMonthsFromEpoch % 12;
-        const daysInMo = new Date(Date.UTC(yr, mo0 + 1, 0)).getUTCDate();
-        const day = Math.min(startDay, daysInMo);
-        const iso = `${yr}-${String(mo0 + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
-        const deflator = Math.pow(1.0 + infMonthlyRate, m);
-        const annualBurnAtM = simAnnualBurn * deflator;
-        const ssnGross = simIncludeSSN ? (computeMonthlySsnForIso(iso, m).totNomGross || 0) : 0.0;
-        const ratesForM = stressProf ? getStressRates(m) : adjustYear(baseRates, Math.floor((m - 1) / 12));
-        const ordForM = (simBearShield && stressProf && m >= ddStartTax && m <= bsEndIncl) ? bearOrder : candidateOrder;
+        const sc = ctx.monthlySchedule[m - 1];
+        const ratesForM = ctx.stressProf ? ctx.getStressRates(m) : ctx.adjustYear(ctx.baseRates, Math.floor((m - 1) / 12));
+        const ordForM = (ctx.useBs && ctx.stressProf && m >= ddStartTax && m <= bsEndIncl) ? bearOrder : candidateOrder;
 
-        const res = stepSimMonth(stateMap, iso, "", 0.0, 0.0, annualBurnAtM / 12.0, false, ordForM, ratesForM, deflator, ssnGross);
-        cumGross += res.monthlyGrossSold || 0;
-        cumTax += res.monthlyTax || 0;
-        cumNet += res.monthlyBurn || 0;
+        const res = stepSimMonth(stateMap, sc.iso, "", 0.0, 0.0, sc.rawBurnMo, false, ordForM, ratesForM, sc.deflator, sc.ssnGross);
+        const disc = isRealMode ? (1.0 / sc.deflator) : 1.0;
+        cumGross += ((res.monthlyGrossSold || 0) + ((res.ssnTaxMo || 0) > 0.005 ? (sc.ssnGross || 0) : 0)) * disc;
+        cumTax += ((res.monthlyTax || 0) + (res.ssnTaxMo || 0)) * disc;
+        cumNet += (res.monthlyBurn || 0) * disc;
 
         const totalVal = _optSpendableTot(stateMap);
         if (depMonth > SIM_TOTAL_MONTHS && (totalVal <= 1.0 || (res.unmetNetBurn || 0) > 1.0)) {
@@ -5219,7 +5839,8 @@
       }
 
       const endSpendTot = _optSpendableTot(stateMap);
-      const terminalNetWealth = Math.max(0, endSpendTot - _optEmbeddedTot(stateMap, endSpendTot));
+      const endDisc = isRealMode ? (1.0 / ctx.monthlySchedule[SIM_TOTAL_MONTHS - 1].deflator) : 1.0;
+      const terminalNetWealth = Math.max(0, (endSpendTot - _optEmbeddedTot(stateMap, endSpendTot)) * endDisc);
 
       const effTaxPct = cumGross > 0 ? (cumTax / cumGross) * 100.0 : 0.0;
       return { cumTax, cumGross, cumNet, effTaxPct, terminalNetWealth, depMonth };
@@ -5288,13 +5909,17 @@
         legendEl.style.display = "inline-flex";
         legendEl.innerHTML = `&#9733; Most tax efficient`;
 
+        const dlrAuditLbl = simDollarMode === "real" ? "Today's $" : "Nominal $";
+        const lensAuditLbl = simActiveModel === "range"
+          ? "Monte Carlo"
+          : (simActiveModel === "historical" ? "historical cohort" : (simActiveModel === "stress" ? "stress" : "single-path"));
         const tipRows = strategies.map(s => {
           const isW = s.preset === winner.preset;
           const mark = isW ? "★ " : "   ";
-          return `${mark}${s.name}: ${fmtUSD0(s.eval.cumTax)} tax (Nominal $, ${s.eval.effTaxPct.toFixed(1)}% eff.)`;
+          return `${mark}${s.name}: ${fmtUSD0(s.eval.cumTax)} tax (${dlrAuditLbl}, ${s.eval.effTaxPct.toFixed(1)}% eff.)`;
         }).join("\n");
 
-        legendEl.setAttribute("data-tip", `${winner.name} ranks first in the 40-year single-path check. It favors later depletion or shortfall first, then lower total tax. If funding ties and taxes are within $100, higher ending after-tax wealth decides.\n${tipRows}\n\nClick to activate.`);
+        legendEl.setAttribute("data-tip", `${winner.name} ranks first in the 40-year ${lensAuditLbl} check. It favors later depletion or shortfall first, then lower total tax (incl. IRC §86 Social Security tax). If funding ties and taxes are within $100, higher ending after-tax wealth decides.\n${tipRows}\n\nClick to activate.`);
       }
     }
 
@@ -5321,18 +5946,20 @@
       if (syncMode) {
         stepper.stepSlice(Infinity);
         const autoOptOrder = stepper.getBestOrder();
+        const auditCtx = _buildOptimizerContext(SIM_TOTAL_MONTHS);
         const strategies = [
           { preset: "tax_optimal", name: "Tax-Optimal", btnId: "sim-order-opt-btn", order: taxOptOrder },
           { preset: "auto_optimal", name: "Auto-Optimize", btnId: "sim-order-auto-btn", order: autoOptOrder },
           { preset: "heir_legacy", name: "Heir Legacy (§1014)", btnId: "sim-order-legacy-btn", order: heirOrder },
           { preset: "goog_first", name: "Concentrated First", btnId: "sim-order-goog-btn", order: googFirstOrder },
         ];
-        strategies.forEach(s => { s.eval = evaluateSimTaxEfficiency(s.order); });
+        strategies.forEach(s => { s.eval = evaluateSimTaxEfficiency(s.order, auditCtx); });
         _applyIdleTaxAuditStrategies(strategies);
         return;
       }
 
       let strategies = null;
+      let auditCtxBg = null;
       let evalIdx = 0;
       function stepBg() {
         _simIdleSliceTimer = null;
@@ -5344,6 +5971,7 @@
             return;
           }
           const autoOptOrder = stepper.getBestOrder();
+          auditCtxBg = _buildOptimizerContext(SIM_TOTAL_MONTHS);
           strategies = [
             { preset: "tax_optimal", name: "Tax-Optimal", btnId: "sim-order-opt-btn", order: taxOptOrder },
             { preset: "auto_optimal", name: "Auto-Optimize", btnId: "sim-order-auto-btn", order: autoOptOrder },
@@ -5354,7 +5982,7 @@
           return;
         }
         if (evalIdx < strategies.length) {
-          strategies[evalIdx].eval = evaluateSimTaxEfficiency(strategies[evalIdx].order);
+          strategies[evalIdx].eval = evaluateSimTaxEfficiency(strategies[evalIdx].order, auditCtxBg);
           evalIdx++;
           _simIdleSliceTimer = setTimeout(stepBg, 8);
           return;
@@ -5552,16 +6180,25 @@
         const cOrth = sdA * Math.sqrt(Math.max(0.0, 1.0 - rhoA * rhoA));
 
         let histKind = "mkt", histMult = 1.0;
-        if (rc === "cash_fixed") {
+        if (rc === "cash_fixed" || sdA <= 0.0) {
           histKind = "zero"; histMult = 0.0;
         } else if (rc === "single_stock") {
           histKind = "ss";
           histMult = (sdA > 1e-6) ? (sdA / 0.36) : 1.0;
         } else if (rc === "crypto_speculative") {
-          histKind = "ss"; histMult = 1.65;
+          histKind = "ss";
+          histMult = 1.65 * (sdA / 0.680);
+        } else if (rc === "broad_equity") {
+          histKind = "mkt";
+          const baseBeta = (a.beta_spy != null) ? Number(a.beta_spy) : 1.0;
+          const volScale = (customVol != null || rvolRaw == null || forcePresetVols || fc.risk_overridden) ? (sdA / 0.140) : 1.0;
+          histMult = baseBeta * volScale;
         } else {
           histKind = "mkt";
-          histMult = (a.beta_spy != null) ? Number(a.beta_spy) : (defaultBetaMap[rc] ?? 1.0);
+          const baseBeta = (a.beta_spy != null) ? Number(a.beta_spy) : (defaultBetaMap[rc] ?? 1.0);
+          const defVRc = defaultVolMap[rc] ?? 0.140;
+          const volScale = (customVol != null && defVRc > 1e-6) ? (sdA / defVRc) : 1.0;
+          histMult = baseBeta * volScale;
         }
 
         // Group buckets that hold the same underlying ticker / primary equity so they share one
@@ -5618,6 +6255,19 @@
       const endDeflator = sched[horizon].deflator;
       const msDeflator = sched[msTargetMonth].deflator;
 
+      const activeSsLogs = [];
+      const activeMktLogs = [];
+      for (let ai = 0; ai < SIM_ASSETS.length; ai++) {
+        const a = SIM_ASSETS[ai];
+        if (a.is_unvested_goog && !simIncludeUnvested) continue;
+        const sp = assetSpecs[ai];
+        if (sp.rc === "single_stock") activeSsLogs.push(sp.mLog);
+        else if (sp.rc === "broad_equity") activeMktLogs.push(sp.mLog);
+      }
+      const hasSsMc = activeSsLogs.length > 0;
+      const ssBearMLog = activeSsLogs.length ? (activeSsLogs.reduce((s, v) => s + v, 0.0) / activeSsLogs.length) : Math.log(1.085);
+      const mktBearMLog = activeMktLogs.length ? (activeMktLogs.reduce((s, v) => s + v, 0.0) / activeMktLogs.length) : Math.log(1.085);
+
       const useBearShield = Boolean(simBearShield);
       const bearOrder = useBearShield ? computeBearShieldOrder(simAssetOrder) : simAssetOrder;
       const allPathInputs = new Array(nPaths);
@@ -5642,7 +6292,10 @@
               }
               fSs = lg - histMuLogG;
               fMkt = lb - histMuLogB;
-              yearlyBear[y] = useBearShield && ((Math.exp(0.08 + fMkt) - 1.0) < -0.05 || (Math.exp(0.08 + fSs) - 1.0) < -0.10);
+              yearlyBear[y] = useBearShield && !zeroVolMode && (
+                (Math.exp(mktBearMLog + fMkt) - 1.0) < -0.05
+                || (hasSsMc && (Math.exp(ssBearMLog + fSs) - 1.0) < -0.10)
+              );
             } else {
               zMkt = rng.gauss();
               yearlyBear[y] = useBearShield && !zeroVolMode && (zMkt < -0.50);
@@ -5688,8 +6341,10 @@
               const ratesM = yearlyRates[yrI];
               const ordM = yearlyBear[yrI - 1] ? bearOrder : null;
               const stepRes = stepSimMonth(stateMap, sc.iso, sc.fullLbl, 0.0, 0.0, sc.rawTarget, false, ordM, ratesM, sc.deflator, sc.ssnGross);
-              const tgt = stepRes.targetMonthlyBurn;
-              if (firstDeplete > horizon && tgt > 1.0 && stepRes.monthlyBurn < tgt - 1.0) firstDeplete = m;
+              if (firstDeplete > horizon) {
+                if ((stepRes.unmetNetBurn || 0) > 1.0) firstDeplete = m;
+                else if ((stepRes.monthlyGrossSold || 0) > 0.01 && _optSpendableTot(stateMap) <= 1.0) firstDeplete = m;
+              }
               if (m <= msTargetMonth) {
                 pathMsGrossReal += stepRes.monthlyGrossSold / sc.deflator;
                 pathMsTaxReal += stepRes.monthlyTax / sc.deflator;
@@ -5948,7 +6603,8 @@
       const meanLogSpTot = sumLogSp / nAll;
 
       const yearWeights = computeCohortYearWeights(allYears, startYearFrom, startYearTo, horizonMonths);
-      const useRealCpi = String(inflationMode || "real_cpi").trim().toLowerCase() === "real_cpi";
+      const rawImNorm = String(inflationMode || "real_cpi").trim().toLowerCase();
+      const useRealCpi = rawImNorm === "real_cpi" || rawImNorm === "cpi";
       const refInfDec = (typeof simInflationPct === "number" ? simInflationPct : 3.0) / 100.0;
       const refInfLog = Math.log(Math.max(0.01, 1.0 + refInfDec));
       const cpiLogMap = {};
@@ -5969,7 +6625,9 @@
         const erDec = (fc.expense_ratio_pct || 0.0) / 100.0;
 
         const isContractualFixed = (
-          a.rate_model === "fixed" || String(a.return_source || "") === "CONTRACT_CREDITED_RATE"
+          a.rate_model === "fixed"
+          || String(a.return_source || "") === "CONTRACT_CREDITED_RATE"
+          || (rc === "cash_fixed" && Boolean(a.is_hypothetical))
         );
         if (isContractualFixed) {
           const mRate = Math.pow(1.0 + Math.max(-0.9999, meanDec - erDec), 1.0 / 12.0) - 1.0;
@@ -5977,18 +6635,43 @@
           continue;
         }
 
-        const tier1Map = {};
-        const hArr = Array.isArray(a.hist_annual_returns) ? a.hist_annual_returns : [];
-        for (let hi = 0; hi < hArr.length; hi++) {
-          const entry = hArr[hi];
-          if (entry && entry.year != null && entry.ret_pct != null) {
-            tier1Map[Number(entry.year)] = Number(entry.ret_pct) / 100.0;
+        let tier1Map = {};
+        if (!fc.risk_overridden) {
+          const hArr = Array.isArray(a.hist_annual_returns) ? a.hist_annual_returns : [];
+          for (let hi = 0; hi < hArr.length; hi++) {
+            const entry = hArr[hi];
+            if (entry && entry.year != null && entry.ret_pct != null) {
+              tier1Map[Number(entry.year)] = Number(entry.ret_pct) / 100.0;
+            }
+          }
+          const t1Keys = Object.keys(tier1Map).map(Number);
+          if (t1Keys.length > 0 && fc.vol_pct != null && Number.isFinite(Number(fc.vol_pct))) {
+            if (t1Keys.length > 1) {
+              const t1Logs = {};
+              let sumT1 = 0.0;
+              for (const yk of t1Keys) {
+                const lv = Math.log(Math.max(0.01, 1.0 + tier1Map[yk]));
+                t1Logs[yk] = lv;
+                sumT1 += lv;
+              }
+              const muT1 = sumT1 / t1Keys.length;
+              let varT1 = 0.0;
+              for (const yk of t1Keys) varT1 += (t1Logs[yk] - muT1) ** 2;
+              const sdT1 = Math.sqrt(varT1 / (t1Keys.length - 1));
+              const scaleT1 = (Math.max(0.0, Number(fc.vol_pct)) / 100.0) / Math.max(0.04, sdT1);
+              const scaledMap = {};
+              for (const yk of t1Keys) scaledMap[yk] = Math.exp(muT1 + scaleT1 * (t1Logs[yk] - muT1)) - 1.0;
+              tier1Map = scaledMap;
+            } else if (Number(fc.vol_pct) <= 0.0) {
+              const onlyY = t1Keys[0];
+              tier1Map = { [onlyY]: tier1Map[onlyY] };
+            }
           }
         }
 
         const acUp = String(a.asset_class || "").toUpperCase();
-        const isRila = acUp.includes("RILA") || (String(aid).startsWith("ann_") && rc === "hybrid_buffered");
-        const isFia = acUp.includes("INDEXED_ANNUITY") || (String(aid).startsWith("ann_") && rc === "fixed_income");
+        const isRila = !fc.risk_overridden && (acUp.includes("RILA") || (String(aid).startsWith("ann_") && rc === "hybrid_buffered"));
+        const isFia = !fc.risk_overridden && (acUp.includes("INDEXED_ANNUITY") || (String(aid).startsWith("ann_") && rc === "fixed_income"));
 
         const rawSeries = {};
         for (const y of allYears) {
@@ -6015,7 +6698,9 @@
               } else if (rc === "real_diversifier") {
                 rVal = goldR;
               } else if (rc === "broad_equity") {
-                const beta = a.beta_spy != null ? Number(a.beta_spy) : 1.0;
+                const beta = (fc.vol_pct != null && Number.isFinite(Number(fc.vol_pct)))
+                  ? ((Math.max(0.0, Number(fc.vol_pct)) / 100.0) / Math.max(0.08, sdSpTot))
+                  : (a.beta_spy != null ? Number(a.beta_spy) : 1.0);
                 rVal = Math.max(-0.95, tbillR + beta * (spR - tbillR));
               } else {
                 const defV = rc === "single_stock" ? 35.0 : 68.0;
@@ -6032,14 +6717,28 @@
         }
 
         if (centerMode === "anchor") {
+          const t1Ys = allYears.filter(y => y in tier1Map);
+          const prYs = allYears.filter(y => !(y in tier1Map));
+          const hasSplice = t1Ys.length > 0 && t1Ys.length < nAll;
           if (useRealCpi) {
             const realLogs = {};
-            let avgRealLog = 0.0;
             for (const y of allYears) {
-              const rl = Math.log(Math.max(0.01, 1.0 + rawSeries[y])) - cpiLogMap[y];
-              realLogs[y] = rl;
-              avgRealLog += yearWeights[y] * rl;
+              realLogs[y] = Math.log(Math.max(0.01, 1.0 + rawSeries[y])) - cpiLogMap[y];
             }
+            if (hasSplice) {
+              const wT1 = t1Ys.reduce((s, y) => s + yearWeights[y], 0.0);
+              const wPr = prYs.reduce((s, y) => s + yearWeights[y], 0.0);
+              const muT1R = wT1 > 1e-12
+                ? (t1Ys.reduce((s, y) => s + yearWeights[y] * realLogs[y], 0.0) / wT1)
+                : (t1Ys.reduce((s, y) => s + realLogs[y], 0.0) / t1Ys.length);
+              const muPrR = wPr > 1e-12
+                ? (prYs.reduce((s, y) => s + yearWeights[y] * realLogs[y], 0.0) / wPr)
+                : (prYs.reduce((s, y) => s + realLogs[y], 0.0) / prYs.length);
+              const shiftR = muT1R - muPrR;
+              for (const y of prYs) realLogs[y] += shiftR;
+            }
+            let avgRealLog = 0.0;
+            for (const y of allYears) avgRealLog += yearWeights[y] * realLogs[y];
             const mRealLog = mLog - refInfLog;
             for (const y of allYears) {
               const innRealY = realLogs[y] - avgRealLog;
@@ -6048,12 +6747,23 @@
             }
           } else {
             const nomLogs = {};
-            let avgNomLog = 0.0;
             for (const y of allYears) {
-              const nl = Math.log(Math.max(0.01, 1.0 + rawSeries[y]));
-              nomLogs[y] = nl;
-              avgNomLog += yearWeights[y] * nl;
+              nomLogs[y] = Math.log(Math.max(0.01, 1.0 + rawSeries[y]));
             }
+            if (hasSplice) {
+              const wT1 = t1Ys.reduce((s, y) => s + yearWeights[y], 0.0);
+              const wPr = prYs.reduce((s, y) => s + yearWeights[y], 0.0);
+              const muT1N = wT1 > 1e-12
+                ? (t1Ys.reduce((s, y) => s + yearWeights[y] * nomLogs[y], 0.0) / wT1)
+                : (t1Ys.reduce((s, y) => s + nomLogs[y], 0.0) / t1Ys.length);
+              const muPrN = wPr > 1e-12
+                ? (prYs.reduce((s, y) => s + yearWeights[y] * nomLogs[y], 0.0) / wPr)
+                : (prYs.reduce((s, y) => s + nomLogs[y], 0.0) / prYs.length);
+              const shiftN = muT1N - muPrN;
+              for (const y of prYs) nomLogs[y] += shiftN;
+            }
+            let avgNomLog = 0.0;
+            for (const y of allYears) avgNomLog += yearWeights[y] * nomLogs[y];
             for (const y of allYears) {
               const innY = nomLogs[y] - avgNomLog;
               const netAnn = (Math.exp(mLog + innY) - 1.0) - erDec;
@@ -6084,7 +6794,9 @@
       const firstY = allYears[0], lastY = allYears[allYears.length - 1];
 
       const horizon = Math.round(opts.horizonMonths != null ? opts.horizonMonths : SIM_TOTAL_MONTHS);
-      const inflationMode = String(opts.inflationMode || cohortInflationMode || "real_cpi").toLowerCase();
+      const rawInfMode = String(opts.inflationMode || cohortInflationMode || "real_cpi").trim().toLowerCase();
+      const useRealCpiCoh = rawInfMode === "real_cpi" || rawInfMode === "cpi";
+      const inflationMode = useRealCpiCoh ? "real_cpi" : "flat";
       const centerMode = String(opts.centerMode || cohortCenterMode || "anchor").toLowerCase();
       const spotlight = new Set((opts.spotlight || []).map(Number));
       const flatInfMonthly = Math.pow(1.0 + simInflationPct / 100.0, 1.0 / 12.0) - 1.0;
@@ -6093,9 +6805,11 @@
       const startMonth0 = (parseInt(TODAY_ISO.slice(5, 7), 10) || 11) - 1;
       const startDay = parseInt(TODAY_ISO.slice(8, 10), 10) || 10;
 
-      const defFrom = (cohortStartFrom != null && cohortStartFrom >= 0) ? cohortStartFrom : firstY;
-      const yFrom = Math.max(firstY, Math.round(opts.startYearFrom != null ? opts.startYearFrom : defFrom));
-      const yTo = Math.min(lastY, Math.round(opts.startYearTo != null ? opts.startYearTo : lastY));
+      const defFrom = (cohortStartFrom != null && Number.isFinite(Number(cohortStartFrom)) && Number(cohortStartFrom) >= 0) ? Number(cohortStartFrom) : firstY;
+      const rawOptFrom = opts.startYearFrom;
+      const effOptFrom = (rawOptFrom != null && Number.isFinite(Number(rawOptFrom)) && Number(rawOptFrom) >= 0) ? Number(rawOptFrom) : defFrom;
+      const yFrom = Math.max(firstY, Math.round(effOptFrom));
+      const yTo = Math.min(lastY, Math.round(opts.startYearTo != null && Number.isFinite(Number(opts.startYearTo)) ? Number(opts.startYearTo) : lastY));
 
       const ssRetPct = r => Number(r.single_stock_ret_pct ?? r.goog_ret_pct ?? 0);
       const adjustYear = centerMode === "anchor" ? buildYearRateAdjuster() : rates => rates;
@@ -6146,6 +6860,7 @@
 
       const useBearShield = Boolean(simBearShield);
       const bearOrder = useBearShield ? computeBearShieldOrder(simAssetOrder) : simAssetOrder;
+      const hasSsCoh = SIM_ASSETS.some(a => !(a.is_unvested_goog && !simIncludeUnvested) && resolveSimAssetForecast(a).risk_class === "single_stock");
       const recordsByYear = {};
       let cCursor = 0;
 
@@ -6159,7 +6874,7 @@
           const runMonths = Math.min(horizon, availYears * 12);
 
           const stateMap = cloneSimAssetState();
-          let deflator = 1.0, depletedMonth = null;
+          let deflator = 1.0, ssnDflHwm = 1.0, depletedMonth = null;
           const line = [];
           const cpNomByM = {}, cpRealByM = {};
           let hasMs = false, msRealY = 0.0, msNomY = 0.0, msTaxRealY = 0.0, msTaxNomY = 0.0, msEffTaxY = 0.0, msEffTaxNomY = 0.0;
@@ -6172,18 +6887,21 @@
               const histYear = Math.min(lastY, Y + (m === 0 ? 0 : Math.floor((m - 1) / 12)));
               const row = ydata[histYear] || ydata[lastY];
               const prior = histYear > Y && ydata[histYear - 1];
-              cyBear = useBearShield && prior && (Number(prior.sp_total_ret_pct ?? prior.sp_ret_pct) < -5 || Number(prior.sp_ret_pct) < -5 || ssRetPct(prior) < -10);
+              cyBear = useBearShield && prior && (Number(prior.sp_total_ret_pct ?? prior.sp_ret_pct) < -5 || Number(prior.sp_ret_pct) < -5 || (hasSsCoh && ssRetPct(prior) < -10));
               cyRates = adjustYear(byYearAssetRates[histYear] || byYearAssetRates[lastY], histYear - Y);
               cyTbill = Number(row.tbill_3m_pct ?? 3.5);
-              cyInf = inflationMode === "real_cpi" ? Math.pow(1 + row.inflation_pct / 100, 1 / 12) - 1 : flatInfMonthly;
+              cyInf = useRealCpiCoh ? Math.pow(1 + row.inflation_pct / 100, 1 / 12) - 1 : flatInfMonthly;
             }
             if (m > 0) {
               deflator *= 1 + cyInf;
+              if (deflator > ssnDflHwm) ssnDflHwm = deflator;
               const rawTarget = (simAnnualBurn * deflator) / 12;
-              const ssnGrossC = inflationMode === "real_cpi" ? (sc.ssnGrossRealBase * deflator) : sc.ssnGrossFlat;
+              const ssnGrossC = useRealCpiCoh ? (sc.ssnGrossRealBase * ssnDflHwm) : sc.ssnGrossFlat;
               const stepRes = stepSimMonth(stateMap, sc.iso, sc.fullLbl, 0.0, 0.0, rawTarget, false, cyBear ? bearOrder : null, cyRates, deflator, ssnGrossC, cyTbill);
-              const tgt = stepRes.targetMonthlyBurn;
-              if (depletedMonth === null && tgt > 1 && stepRes.monthlyBurn < tgt - 1) depletedMonth = m;
+              if (depletedMonth === null) {
+                if ((stepRes.unmetNetBurn || 0) > 1.0) depletedMonth = m;
+                else if ((stepRes.monthlyGrossSold || 0) > 0.01 && _optSpendableTot(stateMap) <= 1.0) depletedMonth = m;
+              }
               if (m <= msTargetMonth) {
                 cohortMsGrossReal += stepRes.monthlyGrossSold / deflator;
                 cohortMsTaxReal += stepRes.monthlyTax / deflator;
@@ -6288,7 +7006,7 @@
         let best = null, worst = null;
         pool.forEach(c => { if (!best || c.endReal > best.endReal) best = c; if (!worst || c.endReal < worst.endReal) worst = c; });
 
-        const cohDepVals = pool.map(c => c.depletedMonth != null ? c.depletedMonth : (horizon + 1)).sort((a, b) => a - b);
+        const cohDepVals = pool.map(c => c.depletedMonth != null ? c.depletedMonth : (ranked.length ? (horizon + 1) : c.runMonths)).sort((a, b) => a - b);
         const cohMedDep = cohDepVals.length ? mcPercentile(cohDepVals, 0.50) : (horizon + 1);
         const cohMedYearsSolvent = cohMedDep > horizon ? Math.round((horizon / 12.0) * 10) / 10 : Math.round((cohMedDep / 12.0) * 10) / 10;
 
@@ -6331,7 +7049,7 @@
             repBars[0] = { totalVal: snap0.totalVal, assetVals: snap0.assetVals, sales: [], deflator: 1.0 };
             let repPrevTot = snap0.totalVal;
             let repCumVested = 0, repCumRealVested = 0, repCumWork = 0, repCumRealWork = 0, repCumDep = 0, repCumRealDep = 0, repCumOutNom = 0, repCumOutReal = 0;
-            let repDfl = 1.0, repRates = {}, repInf = 0.0, repBear = false, repTbill = 3.5;
+            let repDfl = 1.0, repSsnHwm = 1.0, repRates = {}, repInf = 0.0, repBear = false, repTbill = 3.5;
             const repRun = Math.min(horizon, (lastY - repY + 1) * 12);
             for (let m = 1; m <= repRun; m++) {
               const sc = skel[m];
@@ -6339,14 +7057,15 @@
                 const hy = Math.min(lastY, repY + Math.floor((m - 1) / 12));
                 const row = ydata[hy] || ydata[lastY];
                 const prior = hy > repY && ydata[hy - 1];
-                repBear = useBearShield && prior && (Number(prior.sp_total_ret_pct ?? prior.sp_ret_pct) < -5 || Number(prior.sp_ret_pct) < -5 || ssRetPct(prior) < -10);
+                repBear = useBearShield && prior && (Number(prior.sp_total_ret_pct ?? prior.sp_ret_pct) < -5 || Number(prior.sp_ret_pct) < -5 || (hasSsCoh && ssRetPct(prior) < -10));
                 repRates = adjustYear(byYearAssetRates[hy] || byYearAssetRates[lastY], hy - repY);
                 repTbill = Number(row.tbill_3m_pct ?? 3.5);
-                repInf = inflationMode === "real_cpi" ? Math.pow(1 + row.inflation_pct / 100, 1 / 12) - 1 : flatInfMonthly;
+                repInf = useRealCpiCoh ? Math.pow(1 + row.inflation_pct / 100, 1 / 12) - 1 : flatInfMonthly;
               }
               repDfl *= 1.0 + repInf;
+              if (repDfl > repSsnHwm) repSsnHwm = repDfl;
               const rawTarget = (simAnnualBurn * repDfl) / 12.0;
-              const ssnGrossC = inflationMode === "real_cpi" ? (sc.ssnGrossRealBase * repDfl) : sc.ssnGrossFlat;
+              const ssnGrossC = useRealCpiCoh ? (sc.ssnGrossRealBase * repSsnHwm) : sc.ssnGrossFlat;
               const sres = stepSimMonth(repState, sc.iso, sc.fullLbl, 0.0, 0.0, rawTarget, false, repBear ? bearOrder : null, repRates, repDfl, ssnGrossC, repTbill);
               const snapM = summarizeSimStateBuckets(repState);
               const vInM = sres.monthlyVestedInflow || 0;
@@ -6591,7 +7310,10 @@
           assetSpecs.push({ aid, downNetMo: null, bEnd: 0, recNetMo: null });
           return;
         }
-        const s = Number(shocks[rc]);
+        let s = Number(shocks[rc]);
+        const isFiaS = String(a.asset_class || "").toUpperCase() === "INDEXED_ANNUITY"
+          || (String(a.subtitle || "") + " " + String(a.title || "")).toUpperCase().includes("INDEXED ANNUITY");
+        if (isFiaS && !fc.risk_overridden && s < 0.0) s = 0.0;
         const erDec = Math.max(0.0, Math.min(0.99, (Number(fc.expense_ratio_pct) || 0.0) / 100.0));
         const feeMo = Math.pow(1.0 - erDec, 1.0 / 12.0);
         const downGrossMo = Math.pow(Math.max(1e-6, 1.0 + s), 1.0 / downM) - 1.0;
@@ -6609,7 +7331,7 @@
         assetSpecs.push({ aid, downNetMo, bEnd, recNetMo });
       });
 
-      const maxEndM = Math.min(SIM_TOTAL_MONTHS, sM + maxOverrideDur - 1);
+      const maxEndM = Math.min(1200, sM + maxOverrideDur - 1);
       const monthlyMaps = new Map();
       for (let m = sM; m <= maxEndM; m++) {
         const relM = m - sM + 1;
@@ -6962,12 +7684,12 @@
       _onSimModelControlChanged();
     }
     function onMcVolGoogInput(v) {
-      mcGoogVolPct = Math.max(0, Math.min(80, Number(v) || 0));
+      mcGoogVolPct = Math.max(0, Math.min(100, Number(v) || 0));
       mcSingleStockVolPct = mcGoogVolPct;
       _onSimModelControlChanged();
     }
     function onMcVolNonGoogInput(v) {
-      mcNonGoogVolPct = Math.max(0, Math.min(40, Number(v) || 0));
+      mcNonGoogVolPct = Math.max(0, Math.min(100, Number(v) || 0));
       mcBroadEquityVolPct = mcNonGoogVolPct;
       _onSimModelControlChanged();
     }
@@ -7013,8 +7735,7 @@
         const fc = resolveSimAssetForecast(a);
         const rc = String(fc.risk_class || "broad_equity");
         const rcMeta = RISK_CLASSES_META[rc] || { label: rc };
-        const mult = (a.rate_model === "fixed" && !fc.risk_overridden) ? 1.0 : (typeof simOptimismMultiplier === "number" ? simOptimismMultiplier : 1.0);
-        const effNormPct = (Number(fc.growth_pct) || 0) * mult - (Number(fc.expense_ratio_pct) || 0);
+        const effNormPct = (Number(fc.growth_pct) || 0) - (Number(fc.expense_ratio_pct) || 0);
         out.push({
           id,
           rank,
@@ -7569,13 +8290,8 @@
       const anySsnSummary = (wpSummary.investors || []).some(m => Boolean(m.is_ssn_contributor));
       (wpSummary.investors || []).forEach(inv => {
         const scenOvr = _getScenarioMemberRetirementOverride(inv, anySsnSummary);
-        const projInvs = Array.isArray(PROJECT_CFG.investors) ? PROJECT_CFG.investors : [];
-        const ssnInvs = (typeof SSN_INVESTORS !== "undefined" && Array.isArray(SSN_INVESTORS)) ? SSN_INVESTORS : [];
-        const rawP = projInvs[inv.idx] || {};
-        const rawS = ssnInvs[inv.idx] || {};
-        const baseWp = sanitizeWorkPlanJs(rawP.work_plan || rawS.work_plan, inv.milestone_age);
-        if (!baseWp.is_working && scenOvr == null) return;
-        const isOvr = scenOvr != null && (!baseWp.is_working || Math.round(Number(scenOvr)) !== baseWp.default_retirement_age);
+        if (!inv.base_is_working && scenOvr == null) return;
+        const isOvr = scenOvr != null && (!inv.base_is_working || Math.round(Number(scenOvr)) !== inv.default_retirement_age);
         const c = isOvr ? "#38bdf8" : "#f8fafc";
         const statusTxt = inv.is_working ? `Age ${inv.retirement_age}` : "Now";
         retParts.push(`${escHtml(inv.name)}: <b style="color:${c};">${statusTxt}</b>`);
@@ -7788,7 +8504,10 @@
     }
 
     function resetSimAssetOrder(preset) {
-      simOrderPreset = preset || "tax_optimal";
+      const _rawPreset = String(preset || "tax_optimal").trim().toLowerCase();
+      simOrderPreset = ["concentrated_first", "primary_first", "single_stock_first"].includes(_rawPreset)
+        ? "goog_first"
+        : (preset || "tax_optimal");
       const orderBtnMap = {
         tax_optimal: "sim-order-opt-btn",
         heir_legacy: "sim-order-legacy-btn",
@@ -8283,16 +9002,45 @@
     function simMcActive() { return simActiveModel === "range"; }
     function simCohortActive() { return simActiveModel === "historical"; }
 
+    function _simAssetsAndMetaSig() {
+      const assets = (SIM_ASSETS || []).map(a => [
+        a.id,
+        Math.round((Number(a.current_value) || 0) * 100),
+        Math.round((Number(a.cost_basis) || 0) * 100),
+        Math.round((Number(a.surrender_value) || 0) * 100),
+        a.fee_pct,
+        a.expense_ratio_pct,
+        a.maturity_iso || "",
+        Array.isArray(a.tranches) ? a.tranches.length : 0,
+      ]);
+      const invs = [
+        INV0 ? [INV0.birth_year, INV0.birth_month, INV0.milestone_age] : null,
+        INV1 ? [INV1.birth_year, INV1.birth_month, INV1.milestone_age] : null,
+      ];
+      const ssnPias = (typeof SSN_INVESTORS !== "undefined" && Array.isArray(SSN_INVESTORS))
+        ? SSN_INVESTORS.map(s => s && [s.pia_monthly_2026, s.birth_iso, s.fra_years, s.fra_months])
+        : null;
+      return {
+        assets,
+        invs,
+        ssnPias,
+        mRet: simMemberRetirementAges,
+        taxCfg: buildTaxScheduleConfig(),
+        today: TODAY_ISO,
+      };
+    }
+
     function simMcInputsSig() {
-      const totCur = Math.round((SIM_ASSETS || []).reduce((s, a) => s + (Number(a.current_value) || 0), 0) * 100);
       return JSON.stringify({
-        totCur, hf: holdingForecasts, halfLives: holdingHalfLives, hyps: simHypotheticalAssets, burn: simAnnualBurn, inf: simInflationPct,
+        meta: _simAssetsAndMetaSig(),
+        hpLen: Array.isArray(window.MC_HIST_PAIRS) ? window.MC_HIST_PAIRS.length : 0,
+        hf: holdingForecasts, halfLives: holdingHalfLives, hyps: simHypotheticalAssets, burn: simAnnualBurn, inf: simInflationPct,
         unv: simIncludeUnvested, ssn: simIncludeSSN, sa: simIncludeScheduledActions,
         sal: simScheduledActions, order: simAssetOrder, jc: ssnInv0ClaimAge, yc: ssnInv1ClaimAge, cola: ssnColaPct,
         vol: mcSingleStockVolPct, nvol: mcBroadEquityVolPct, corr: mcSingleStockCorr, rm: mcReturnModel, sims: mcSimulations,
         thr: mcSuccessThresholdUsd, hm: simHoldingsMultiplier, opt: simOptimismMultiplier, bs: simBearShield,
         mfj: simMarriedFilingJointly, fl: simMinTaxBracketFloor, fees: holdingFeePct, tr: PROJECT_CFG.tax_rates,
-        r1: simInvestor1RetirementAge, r2: simInvestor2RetirementAge, wp: buildWorkPlanConfig(),
+        r1: simInvestor1RetirementAge, r2: simInvestor2RetirementAge,
       });
     }
     function _currentMcParams() {
@@ -8313,14 +9061,15 @@
       };
     }
     function cohortInputsSig() {
-      const totCur = Math.round((SIM_ASSETS || []).reduce((s, a) => s + (Number(a.current_value) || 0), 0) * 100);
       return JSON.stringify({
-        totCur, hf: holdingForecasts, halfLives: holdingHalfLives, hyps: simHypotheticalAssets, burn: simAnnualBurn, inf: simInflationPct,
+        meta: _simAssetsAndMetaSig(),
+        spot: cohortSpotlight,
+        hf: holdingForecasts, halfLives: holdingHalfLives, hyps: simHypotheticalAssets, burn: simAnnualBurn, inf: simInflationPct,
         unv: simIncludeUnvested, ssn: simIncludeSSN, sa: simIncludeScheduledActions,
         sal: simScheduledActions, order: simAssetOrder, jc: ssnInv0ClaimAge, yc: ssnInv1ClaimAge, cola: ssnColaPct,
         cm: cohortCenterMode, im: cohortInflationMode, from: cohortStartFrom, hm: simHoldingsMultiplier, opt: simOptimismMultiplier, bs: simBearShield,
         mfj: simMarriedFilingJointly, fl: simMinTaxBracketFloor, fees: holdingFeePct, tr: PROJECT_CFG.tax_rates,
-        r1: simInvestor1RetirementAge, r2: simInvestor2RetirementAge, wp: buildWorkPlanConfig(),
+        r1: simInvestor1RetirementAge, r2: simInvestor2RetirementAge,
       });
     }
     function _cohortStatus(html) { const el = document.getElementById("sim-cohort-status"); if (el) el.innerHTML = html; }
@@ -8350,16 +9099,17 @@
       const sig = simMcInputsSig();
       if (_mcResult && _mcResultSig === sig) return _mcResult;
       if (_mcProgressiveResult && _mcProgressiveSig === sig) return _mcProgressiveResult;
-      return _mcProgressiveResult || _mcResult || null;
+      return null;
     }
 
     function getLiveCohortDisplayResult() {
       if (!simCohortActive()) return null;
       const sig = cohortInputsSig();
-      if (_cohortResult && _cohortResultSig === sig) return _cohortResult;
-      if (_cohortProgressiveResult && _cohortProgressiveSig === sig) return _cohortProgressiveResult;
-      const fallback = _cohortProgressiveResult || _cohortResult || null;
-      return (fallback && fallback.available) ? fallback : null;
+      if (_cohortResult && _cohortResultSig === sig) return _cohortResult && _cohortResult.available ? _cohortResult : null;
+      if (_cohortProgressiveResult && _cohortProgressiveSig === sig) {
+        return _cohortProgressiveResult && _cohortProgressiveResult.available ? _cohortProgressiveResult : null;
+      }
+      return null;
     }
 
     function _scheduleProgressiveSim(kind) {
@@ -9446,8 +10196,11 @@
         const cumDepDisp = isReal ? (attrSrc.cumRealSchedDeposit || 0) : (attrSrc.cumSchedDeposit || 0);
         const cumInflowsDisp = cumVestedDisp + cumWorkDisp + cumDepDisp;
         const cumOutflowsDisp = isReal ? (attrSrc.cumRealOutflows || 0) : (attrSrc.cumOutflowsNom || 0);
-        const cumNetRetDisp = dispHeadline - (startVestedDisp + cumInflowsDisp - cumOutflowsDisp);
-        const totDeltaDisp = dispHeadline - startVestedDisp;
+        const attrEndDisp = repBar
+          ? ((repBar.totalVal || 0) * (isReal ? (1.0 / (repBar.deflator || 1.0)) : 1.0))
+          : dispHeadline;
+        const cumNetRetDisp = attrEndDisp - (startVestedDisp + cumInflowsDisp - cumOutflowsDisp);
+        const totDeltaDisp = attrEndDisp - startVestedDisp;
         const totDeltaCol = totDeltaDisp >= -0.5 ? "#34d399" : "#fb7185";
         const retCol = cumNetRetDisp >= 0.5 ? "#34d399" : (cumNetRetDisp < -0.5 ? "#fb7185" : "#94a3b8");
         const retLbl = isReal ? "Net Real Return (vs CPI)" : "Net Market Growth";

@@ -1391,7 +1391,9 @@ def _backfill_missing_snapshots(
             continue
         try:
             mdoc = json.loads(fpath.read_text(encoding="utf-8"))
-            mset = canonicalize_model_settings(mdoc.get("settings") or {})
+            _p_cfg = (shared_payload or {}).get("project") if isinstance((shared_payload or {}).get("project"), dict) else None
+            _p_assets = (shared_payload or {}).get("retirement_sim_assets") if isinstance(shared_payload, dict) else None
+            mset = canonicalize_model_settings(mdoc.get("settings") or {}, cfg=_p_cfg, sim_assets=_p_assets)
             mkpi = mdoc.get("kpi_summary") or {}
             eval_res, mkpi2, _ = _evaluate_model_for_store(
                 mset,
@@ -1586,7 +1588,9 @@ def ensure_models_migrated(saves_dir: Path | None = None) -> dict[str, Any]:
                 mtime_iso = datetime.fromtimestamp(stat.st_mtime).astimezone().isoformat(timespec="seconds")
                 friendly_name = sanitize_save_name(str(raw.get("name") or src_path.stem))
                 raw_settings = raw.get("settings") if isinstance(raw.get("settings"), dict) else raw
-                canon_settings = canonicalize_model_settings(raw_settings)
+                _s_cfg_path = saves_dir.parent / "project.json"
+                _s_cfg = load_config(_s_cfg_path) if _s_cfg_path.is_file() else None
+                canon_settings = canonicalize_model_settings(raw_settings, cfg=_s_cfg)
 
                 mid = f"{seq:03d}"
                 seq += 1
@@ -1752,8 +1756,11 @@ def list_saves_payload(saves_dir: Path | None = None) -> dict[str, Any]:
             mid = str(raw.get("id") or entry.get("id") or "")
             name = str(raw.get("name") or entry.get("name") or fpath.stem)
             snap_rel = str(raw.get("snapshot") or entry.get("snapshot") or f"{SNAPSHOTS_SUBDIR}/{fpath.stem}.jpg")
+            _s_cfg_path = saves_dir.parent / "project.json"
+            _s_cfg = load_config(_s_cfg_path) if _s_cfg_path.is_file() else None
             settings = canonicalize_model_settings(
-                raw.get("settings") if isinstance(raw.get("settings"), dict) else {}
+                raw.get("settings") if isinstance(raw.get("settings"), dict) else {},
+                cfg=_s_cfg,
             )
             created_at = str(raw.get("created_at") or entry.get("created_at") or _now_iso())
             updated_at = str(raw.get("updated_at") or entry.get("updated_at") or created_at)
@@ -1878,7 +1885,9 @@ def write_save_file(
         active_sdir = get_saves_dir()
         is_primary_store = active_sdir is not None and saves_dir.resolve() == active_sdir.resolve()
         clean_name = sanitize_save_name(name)
-        canon_settings = canonicalize_model_settings(settings)
+        _s_cfg_path = saves_dir.parent / "project.json"
+        _s_cfg = load_config(_s_cfg_path) if _s_cfg_path.is_file() else None
+        canon_settings = canonicalize_model_settings(settings, cfg=_s_cfg)
         now_iso = _now_iso()
 
         # DESIGN INTENT (Scenario Protection & SA2-16):

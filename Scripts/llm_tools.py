@@ -1193,37 +1193,25 @@ def tool_control_live_ui(
     today_iso = str(payload.get("today_iso"))
     patch: dict[str, Any] = {}
     if use_ref_rates:
-        refs = get_reference_rates(payload)
-        hf_ref: dict[str, dict[str, Any]] = {}
-        proj_sym = str(((payload.get("project") or {}).get("primary_equity_symbol")) or "").strip().upper()
-        if proj_sym:
-            hf_ref[proj_sym] = {"growth_pct": float(refs["goog_ref_pct"]), "risk_class": "single_stock"}
-        for a in payload.get("retirement_sim_assets") or []:
-            fk = str(a.get("forecast_key") or a["id"])
-            entry_ref: dict[str, Any] = {
-                "growth_pct": float(a.get("ref_growth_pct", 0.0)),
-                "risk_class": str(a.get("default_risk_class") or "broad_equity"),
-            }
-            if a.get("realized_vol_pct") is not None:
-                entry_ref["vol_pct"] = round(float(a["realized_vol_pct"]), 2)
-            hf_ref[fk] = entry_ref
-        patch["holdingForecasts"] = hf_ref
+        eff_ref = build_effective_settings(payload, {}, use_ref_rates=True)
+        patch["holdingForecasts"] = eff_ref["holdingForecasts"]
         patch["holdingHalfLives"] = {}
         patch["simHoldingsMultiplier"] = 1.0
         patch["simOptimismMultiplier"] = 1.0
-        patch["simAnnualBurn"] = refs["burn_ref_usd"]
-        patch["simInflationPct"] = refs["inflation_ref_pct"]
-        patch["ssnColaPct"] = refs["ssn_cola_ref_pct"]
-        # DA2-18: Reset scenario progressive-tax & retirement-age overrides to None so they inherit Portfolio Reference settings.
+        patch["simAnnualBurn"] = eff_ref["simAnnualBurn"]
+        patch["simInflationPct"] = eff_ref["simInflationPct"]
+        patch["ssnColaPct"] = eff_ref["ssnColaPct"]
+        # DA2-18: Reset scenario progressive-tax & retirement-age overrides so they inherit Portfolio Reference settings.
         patch["simMarriedFilingJointly"] = None
         patch["simMinTaxBracketFloor"] = None
         patch["simInvestor1RetirementAge"] = None
         patch["simInvestor2RetirementAge"] = None
-        ssn_invs = (payload.get("ssn_model") or {}).get("investors") or []
-        k0 = ssn_invs[0].get("claim_setting_key", "ssnInvestor1ClaimAge") if len(ssn_invs) > 0 else "ssnInvestor1ClaimAge"
-        k1 = ssn_invs[1].get("claim_setting_key", "ssnInvestor2ClaimAge") if len(ssn_invs) > 1 else "ssnInvestor2ClaimAge"
-        patch[k0] = refs.get("ssn_inv0_claim_ref_age", 67)
-        patch[k1] = refs.get("ssn_inv1_claim_ref_age", 67)
+        patch["simMemberRetirementAges"] = {}
+        for ck, cv in eff_ref.items():
+            if ck.startswith("ssn") and ck.endswith("ClaimAge"):
+                patch[ck] = cv
+        # Flag full-map replacement so `_mergeSettingsPatch` clears stale keys in `holdingForecasts` / `holdingHalfLives`
+        patch["__replaceMaps"] = ["holdingForecasts", "holdingHalfLives", "simMemberRetirementAges"]
 
     if isinstance(settings_patch, dict):
         for k, v in settings_patch.items():
@@ -1348,15 +1336,16 @@ GEMINI_TOOL_DECLARATIONS = [
                         "simHoldingsMultiplier (starting vested holdings scale [0.0..5.0], default 1.0), "
                         "simOptimismMultiplier (growth multiplier, default 1.0), "
                         "holdingForecasts ({forecast_key: {growth_pct, risk_class, vol_pct, fee_pct}}), "
-                        "holdingHalfLives ({forecast_key: years}), "
-                        "mcReturnModel ('normal'|'historical'), mcSimulations, mcSingleStockVolPct, mcBroadEquityVolPct, mcSingleStockCorr, "
-                        "cohortCenterMode ('anchor'|'raw'), cohortStartFrom (year int, default 1947), cohortInflationMode ('real_cpi'|'nominal'), "
-                        "simAnnualBurn, simInflationPct, taxMode ('net'|'gross'), "
-                        "simIncludeUnvested (bool), simIncludeSSN (bool), ssnColaPct, <claim_setting_key> (from ssn_model.investors), "
+                        "holdingHalfLives ({forecast_key: years}), holdingFeePct ({forecast_key: fee_pct}), "
+                        "mcReturnModel ('normal'|'historical'), mcSimulations, mcSuccessThresholdUsd, mcSingleStockVolPct, mcBroadEquityVolPct, mcSingleStockCorr, "
+                        "cohortCenterMode ('anchor'|'raw'), cohortStartFrom (year int, -1 for earliest), cohortInflationMode ('real_cpi'|'flat'), "
+                        "simAnnualBurn, simInflationPct, "
+                        "simIncludeUnvested (bool), simIncludeSSN (bool), ssnColaPct, <claim_setting_key> (from ssn_model.investors, 62..70), "
                         "simInvestor1RetirementAge (int|null), simInvestor2RetirementAge (int|null), "
-                        "simIncludeScheduledActions (bool), simMarriedFilingJointly (bool), "
-                        "simMinTaxBracketFloor ('none'|'10'|'12'|'22'|'24'|'32'|'35'|'37'), "
-                        "simBearShield (bool), simOrderPreset ('tax_optimal'|'auto_optimal'|'heir_legacy'|'custom'), "
+                        "simMemberRetirementAges ({'member_<idx>_retirement_age': age_int}), "
+                        "simIncludeScheduledActions (bool), simMarriedFilingJointly (bool|null), "
+                        "simMinTaxBracketFloor ('none'|'10'|'12'|'22'|'24'|'32'|'35'|'37'|null), "
+                        "simBearShield (bool), simOrderPreset ('tax_optimal'|'auto_optimal'|'heir_legacy'|'concentrated_first'|'custom'), "
                         "simAssetOrder ([bucket_or_asset_id, ...]), "
                         "simScheduledActions ([{type:'withdrawal'|'deposit'|'transfer', cadence:'one_time'|'monthly'|'quarterly'|'annual'|'on_vest', amount_mode:'usd'|'pct_of_source', amount, ym:'YYYY-MM', from_asset_id, to_asset_id, dollar_mode:'today'|'nominal'}]), "
                         "simHypotheticalAssets ([{id, label, risk_class, growth_pct, expense_ratio_pct}])."
@@ -1454,7 +1443,7 @@ GEMINI_TOOL_DECLARATIONS = [
                 "name": {"type": "STRING", "description": "Scenario friendly display name."},
                 "base_save": {"type": "STRING", "description": "Optional existing Scenario ID or name to branch from."},
                 "use_ref_rates": {"type": "BOOLEAN", "description": "If True, populates Reference (`Ref:`) rates."},
-                "overrides": {"type": "OBJECT", "description": "Settings overrides matching holdings__run_simulation.overrides (holdingForecasts with vol_pct/fee_pct, holdingHalfLives, simActiveModel, simStressScenario, simHoldingsMultiplier, simOptimismMultiplier, MC/cohort params, simOrderPreset, simAssetOrder, simBearShield, simMarriedFilingJointly, simMinTaxBracketFloor, simInvestor1RetirementAge, simInvestor2RetirementAge, SSN claim ages, simScheduledActions, simHypotheticalAssets)."},
+                "overrides": {"type": "OBJECT", "description": "Settings overrides matching holdings__run_simulation.overrides (holdingForecasts with vol_pct/fee_pct, holdingHalfLives, holdingFeePct, simActiveModel, simStressScenario, simHoldingsMultiplier, simOptimismMultiplier, MC/cohort params, simOrderPreset, simAssetOrder, simBearShield, simMarriedFilingJointly, simMinTaxBracketFloor, simInvestor1RetirementAge, simInvestor2RetirementAge, simMemberRetirementAges, SSN claim ages, simScheduledActions, simHypotheticalAssets)."},
                 "notes_md": {"type": "STRING", "description": "Structured Markdown thesis/notes stored on the Scenario."},
                 "author": {"type": "OBJECT", "description": "Author metadata ({type: 'ai_advisor'|'human', model: '...', prompt_type: '...'})."},
                 "model_name": {"type": "STRING", "description": "LLM model identifier signing an `action='upvote'` concurrence."},
@@ -1474,7 +1463,7 @@ GEMINI_TOOL_DECLARATIONS = [
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "settings_patch": {"type": "OBJECT", "description": "Settings to update live in the browser (same keys as holdings__run_simulation.overrides: holdingForecasts, holdingHalfLives, simActiveModel, simStressScenario, simCustomShockPct, simHoldingsMultiplier, simOptimismMultiplier, simAnnualBurn, simInflationPct, taxMode, simIncludeUnvested, simIncludeSSN, claim-age keys, simBearShield, simOrderPreset, simAssetOrder, mcReturnModel, mcSimulations, cohortCenterMode, cohortStartFrom, simScheduledActions, simHypotheticalAssets)."},
+                "settings_patch": {"type": "OBJECT", "description": "Settings to update live in the browser (same keys as holdings__run_simulation.overrides: holdingForecasts, holdingHalfLives, holdingFeePct, simActiveModel, simStressScenario, simCustomShockPct, simHoldingsMultiplier, simOptimismMultiplier, simAnnualBurn, simInflationPct, taxMode, simIncludeUnvested, simIncludeSSN, claim-age keys, simInvestor1RetirementAge, simInvestor2RetirementAge, simMemberRetirementAges, simMarriedFilingJointly, simMinTaxBracketFloor, simBearShield, simOrderPreset, simAssetOrder, mcReturnModel, cohortCenterMode, cohortInflationMode, cohortStartFrom, simScheduledActions, simHypotheticalAssets)."},
                 "view_patch": {"type": "OBJECT", "description": "View toggles: simDollarMode ('real'|'nominal'), simScaleMode ('auto'|'log'|'linear'), simActiveModel ('single_path'|'stress'|'range'|'historical'), simPreset, and stackMode."},
                 "switch_screen": {"type": "STRING", "description": "'models', 'portfolio', 'primary', 'retirement', or 'income'."},
                 "refresh_action": {"type": "STRING", "description": "'primary_quote' or 'reload_page'."},

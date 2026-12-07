@@ -475,7 +475,7 @@
     let SIM_ASSETS = [...BASE_SIM_ASSETS];
     let holdingForecasts = {};
     let holdingHalfLives = {};
-    let holdingFeePct = (function() {
+    function _buildBaseHoldingFeePct(includePrefs = true) {
       const m = {};
       (BASE_SIM_ASSETS || []).forEach(a => {
         const fk = a && (a.forecast_key || a.id);
@@ -489,8 +489,23 @@
           if (cfk && ch.fee_pct != null && Number(ch.fee_pct) > 0) m[cfk] = Number(ch.fee_pct);
         });
       });
+      if (includePrefs) {
+        try {
+          if (globalPreferences && globalPreferences.friendly_names && typeof globalPreferences.friendly_names === "object") {
+            Object.entries(globalPreferences.friendly_names).forEach(([fk, item]) => {
+              if (!item || typeof item !== "object") return;
+              if (item.fee_pct === null) {
+                delete m[fk];
+              } else if (item.fee_pct !== undefined && Number.isFinite(Number(item.fee_pct))) {
+                m[fk] = Math.max(0, Number(item.fee_pct));
+              }
+            });
+          }
+        } catch (_tdzErr) {}
+      }
       return m;
-    })();
+    }
+    let holdingFeePct = _buildBaseHoldingFeePct(false);
     let simMarriedFilingJointly = null;
     let simMinTaxBracketFloor = null;
     let simInvestor1RetirementAge = null;
@@ -609,11 +624,14 @@
           const rc = RISK_CLASSES_META[rcRaw] ? rcRaw : fbRc;
           const rawVol = entry.vol_pct != null ? Number(entry.vol_pct) : null;
           const volPct = (rawVol != null && Number.isFinite(rawVol)) ? Math.max(0, Math.min(150, rawVol)) : null;
+          const rawFee = (entry.fee_pct != null && typeof entry.fee_pct !== "boolean") ? Number(entry.fee_pct) : null;
+          const feePct = (rawFee != null && Number.isFinite(rawFee)) ? Math.max(0, Math.min(20, rawFee)) : null;
           const riskOverridden = Boolean(entry.risk_overridden) || (Boolean(entry.risk_class) && rc !== fbRc);
           return {
             growth_pct: gp,
             risk_class: rc,
             vol_pct: volPct,
+            fee_pct: feePct,
             inherited: cand !== key,
             inherited_from: cand === key ? null : cand,
             is_override: true,
@@ -626,6 +644,7 @@
         growth_pct: Number(fallbackGrowth) || 0,
         risk_class: fbRc,
         vol_pct: null,
+        fee_pct: null,
         inherited: false,
         inherited_from: null,
         is_override: false,
@@ -716,6 +735,9 @@
           growth_pct: Math.round(gp * 100) / 100,
           risk_class: rc
         };
+        if (useRefRates && (rm === "fixed" || String(a.return_source || "") === "CONTRACT_CREDITED_RATE")) {
+          entry.use_reference = true;
+        }
         if (useRefRates && rc !== "cash_fixed" && a.realized_vol_pct != null && Number.isFinite(Number(a.realized_vol_pct)) && Number(a.realized_vol_pct) > 0) {
           entry.vol_pct = Math.round(Number(a.realized_vol_pct) * 100) / 100;
         }
@@ -831,8 +853,8 @@
 
     function effectiveMultipliedCurveRate(rawRate, baseStart, eqFloor, mult) {
       const m = Number(mult);
-      if (m <= 0.0) return 0.0;
-      if (m >= 1.0 || eqFloor == null || baseStart <= eqFloor || rawRate >= baseStart) {
+      if (m === 0.0) return 0.0;
+      if (m < 0.0 || m >= 1.0 || eqFloor == null || baseStart <= eqFloor || rawRate >= baseStart) {
         return rawRate * m;
       }
       const effStart = baseStart * m;
@@ -1676,12 +1698,15 @@
       const fc = resolveSimAssetForecast(asset);
       const feePct = Number(fc.expense_ratio_pct) || 0;
       const netGp = fc.net_growth_pct != null ? Number(fc.net_growth_pct) : ((Number(fc.growth_pct) || 0) - feePct);
-      if (yearsAhead <= 1 || holdingFadeTarget(asset) == null)
-        return (1 + netGp / 100) ** yearsAhead;
-      const curve = holdingReturnCurve(asset, fc.base_growth_pct);
+      const eqFloor = holdingFadeTarget(asset);
+      if (yearsAhead <= 1 || eqFloor == null)
+        return Math.pow(Math.max(0.01, 1 + netGp / 100), yearsAhead);
+      const effHl = holdingHalfLife(asset, false, holdingHalfLives, fc);
+      const curve = holdingReturnCurve(asset, fc.base_growth_pct, effHl);
       let factor = 1;
       for (let year = 0; year < yearsAhead; year++) {
-        factor *= (1 + (curve(year) * fc.growth_multiplier - feePct) / 100) ** Math.min(1, yearsAhead - year);
+        const effRate = effectiveMultipliedCurveRate(curve(year), fc.base_growth_pct, eqFloor, fc.growth_multiplier);
+        factor *= Math.pow(Math.max(0.01, 1 + (effRate - feePct) / 100), Math.min(1, yearsAhead - year));
       }
       return factor;
     }

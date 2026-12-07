@@ -2,7 +2,7 @@
 
 <!-- GENERATED FILE. Run `make fixtures` (or `python3 -m tests.catalog`) to refresh. -->
 
-**338 tests** across 9 tiers. 82 are tagged as security regressions, 0 are expected failures recording an open finding, and 103 are ported from the pre-fixture suite.
+**349 tests** across 9 tiers. 82 are tagged as security regressions, 0 are expected failures recording an open finding, and 103 are ported from the pre-fixture suite.
 
 Tagged findings: `DA2-01`, `DA2-04`, `DA2-13`, `DA3-01`, `DA3-03`, `DA3-04`, `DA3-05`, `DA3-06`, `DA4-03`, `DA4-07`, `DA4-08b`, `DA4-09`, `DA4-10`, `DA4-11`, `DA4-13`, `DP-01`, `DP-02`, `DP-03`, `DP-04`, `I4`, `LL-01`, `LL-03`, `LL-06`, `LL-08`, `LL-09`, `LL-13`, `LL-14`, `LL-22`, `LL-23`, `S1`, `SA-02`, `SA-03`, `SA-04`, `SA-05`, `SA-06`, `SA-09`, `SA-11`, `SA-13`, `SA-15`, `SA-18`, `SA-20`, `SA2-01`, `SA2-02`, `SA2-03`, `SA2-04`, `SA2-06`, `SA2-07`, `SA2-08`, `SA2-10`, `SA2-11`, `SA2-12`, `SA2-13`, `SA2-14`, `SA2-15`, `SA2-16`, `SA2-17`, `SA2-21`, `SA2-22`, `SA3-01`, `SA3-02`, `SA3-05`, `SA3-06`, `SA3-08`, `SA4-01`, `SA4-03`, `SA4-04`, `SA4-05`, `SA5-01`, `SA5-02`, `SA5-03`, `SA5-04`, `SA5-05`, `SA5-06`, `SA5-07`, `SA5-08`, `SA5-09`, `SA5-10`.
 
@@ -11,7 +11,7 @@ Tagged findings: `DA2-01`, `DA2-04`, `DA2-13`, `DA3-01`, `DA3-03`, `DA3-04`, `DA
 | `unit` | 18 |
 | `parsers` | 28 |
 | `pipeline` | 55 |
-| `engine` | 51 |
+| `engine` | 62 |
 | `parity` | 10 |
 | `render` | 18 |
 | `server` | 99 |
@@ -289,6 +289,22 @@ Tagged findings: `DA2-01`, `DA2-04`, `DA2-13`, `DA3-01`, `DA3-03`, `DA3-04`, `DA
 | `test_rmd_uses_prior_close_for_each_owner_and_plan` | — | `DA3-01` | Separate IRAs of same-age spouses and separate employer plans each owe their own January draw. |
 | `test_pia_uses_eligibility_year_and_later_colas` | — | `DA3-04` | Identical $1,000 AIMEs receive the historical eligibility-year bend points and their subsequent COLAs. |
 | `test_competing_withdrawals_report_funded_amounts` | — | — | Two withdrawals requesting $100 each share only $130 after ordinary expenses. |
+
+### `engine/test_simulation_accuracy_audit.py`
+
+| Case | Portfolio | Covers | Summary |
+| --- | --- | --- | --- |
+| `test_c1_pct_of_source_scheduled_withdrawal_sells_gross_without_spillover_or_false_insolvency` | — | _simulator_ | C-1: 100% `pct_of_source` withdrawal drains only the source bucket gross, leaves other buckets untouched, and reports 0 unmetNetBurn. |
+| `test_c2_locked_annuity_emergency_surrender_taxes_post_fee_distribution_and_taps_principal` | — | _annuities_ | C-2: Emergency surrender deducts carrier fee before taxable income, taps principal cleanly, and keeps surrenderFeePaid out of taxPaid. |
+| `test_c3_and_l1_l2_settings_fee_persistence_negative_optimism_and_burn_clamping` | — | _scenarios_ | C-3, L-1, L-2: holdingFeePct persists & compounds; negative simOptimismMultiplier is continuous; simAnnualBurn allows > $10M. |
+| `test_h2_form1040_order_independence_ltcg_before_vs_after_ordinary_income` | — | _tax_models_ | H-2: Realizing LTCG in Feb then ordinary IRA withdrawal in Oct yields identical total tax to Oct IRA then Feb LTCG. |
+| `test_h4_ssn_irc86_midyear_trueup_widow_filing_status_and_survivor_drc_cap` | — | _social_security_ | H-4: IRC §86 catches up SSN tax on H2 lump withdrawals, flips MFJ->Single after spouse death, and caps deceased DRC at mortality age. |
+| `test_h5_w2_bracket_base_and_per_worker_catchup_caps` | — | _tax_models_ | H-5: Active worker W-2 income raises YTD ordinary bracket floor and caps per-worker catch-up across split 401(k)/IRA rows. |
+| `test_m1_m8_bear_shield_tiering_and_form8606_nondeductible_ira_basis` | — | _wrappers_ | M-1 & M-8: Bear Shield keeps 401k/IRA in Tier 4 and equity VA in Tier 3; Form 8606 nondeductible_basis reduces IRA tax & heir IRD while custodian cost_basis remains 100% taxable. |
+| `test_c4_h7_h8_m7_mc_default_paths_cohort_splice_and_ssn_zero_cola_floor` | — | _cohorts_ | C-4, H-7, H-8, M-7: MC honors mcSimulations=16; Cohort splice has 0 pre-IPO drift; deflation floors SSN COLA at 0%. |
+| `test_c5_m5_solver_preserves_untouched_forecasts_under_multiplier_and_supports_all_target_metrics` | — | _solver_ | C-5 & M-5: solve_simulation works with simOptimismMultiplier != 1.0 without corrupting untouched holdings, and supports primary_equity, investor_2_real, YYYY-MM, and p25_real. |
+| `test_h1_h3_l6_rollover_external_tax_year41_100_actions_and_rmd_depletion_stats` | — | _rmd_ | H-1, H-3, L-6: External cash pays rollover tax when pay_tax_from_proceeds=False; open-ended actions span to month 1200; RMD records tap stats. |
+| `test_python_js_parity_across_audit_fixes` | — | _simulator_ | End-to-end Python <-> JS parity check exercising Form 1040 stacking, W-2 floor, pct_of_source withdrawals, stress, MC bootstrap, cohorts, and optimizer. |
 
 ### `engine/test_solver.py`
 

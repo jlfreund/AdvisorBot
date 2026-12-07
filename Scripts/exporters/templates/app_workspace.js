@@ -53,6 +53,9 @@
         if (entry.vol_pct != null && Number.isFinite(Number(entry.vol_pct))) {
           item.vol_pct = Math.max(0, Math.min(150, roundSnapNum(entry.vol_pct, 2)));
         }
+        if (entry.fee_pct != null && typeof entry.fee_pct !== "boolean" && Number.isFinite(Number(entry.fee_pct))) {
+          item.fee_pct = Math.max(0, Math.min(20, roundSnapNum(entry.fee_pct, 4)));
+        }
         out[fk] = item;
       });
       return out;
@@ -94,10 +97,12 @@
         mcSimulations: 500,
         mcSuccessThresholdUsd: Math.round(Number(mcSuccessThresholdUsd) || 0),
         cohortCenterMode: cohortCenterMode || "anchor",
-        cohortInflationMode: "real_cpi",
+        cohortInflationMode: (cohortInflationMode === "flat" || cohortInflationMode === "nominal") ? "flat" : "real_cpi",
         cohortStartFrom: Math.round(Number(cohortStartFrom)),
-        simMarriedFilingJointly: null,
-        simMinTaxBracketFloor: null,
+        simMarriedFilingJointly: typeof simMarriedFilingJointly === "boolean" ? simMarriedFilingJointly : null,
+        simMinTaxBracketFloor: (simMinTaxBracketFloor != null && String(simMinTaxBracketFloor).trim() !== "" && String(simMinTaxBracketFloor).trim().toLowerCase().replace(/%/g, "") in FLOOR_TAXABLE_STARTS_MFJ)
+          ? String(simMinTaxBracketFloor).trim().toLowerCase().replace(/%/g, "")
+          : null,
         simInvestor1RetirementAge: simInvestor1RetirementAge != null && Number.isFinite(Number(simInvestor1RetirementAge))
           ? Math.round(Number(simInvestor1RetirementAge))
           : null,
@@ -298,10 +303,12 @@
               if (entry.risk_overridden) {
                 outEntry.risk_overridden = true;
               }
-              // DA-B02: Persist custom per-holding volatility (`vol_pct`) across Scenario save/load so
-        // Monte Carlo & Cohort overrides in the Holding Forecast modal are never silently dropped.
-        if (entry.vol_pct != null && Number.isFinite(Number(entry.vol_pct))) {
+              // DA-B02: Persist custom per-holding volatility (`vol_pct`) and fee (`fee_pct`) across Scenario save/load.
+              if (entry.vol_pct != null && Number.isFinite(Number(entry.vol_pct))) {
                 outEntry.vol_pct = Math.max(0, Math.min(150, Math.round(Number(entry.vol_pct) * 100) / 100));
+              }
+              if (entry.fee_pct != null && typeof entry.fee_pct !== "boolean" && Number.isFinite(Number(entry.fee_pct))) {
+                outEntry.fee_pct = Math.max(0, Math.min(20, Math.round(Number(entry.fee_pct) * 10000) / 10000));
               }
               nextHf[fk] = outEntry;
             }
@@ -314,13 +321,13 @@
         } else {
           holdingForecasts = {};
         }
+        holdingFeePct = (typeof _buildBaseHoldingFeePct === "function") ? _buildBaseHoldingFeePct() : {};
         if (snap.holdingFeePct && typeof snap.holdingFeePct === "object" && !Array.isArray(snap.holdingFeePct)) {
-          if (!holdingFeePct || typeof holdingFeePct !== "object") holdingFeePct = {};
           Object.entries(snap.holdingFeePct).forEach(([fk, rawFee]) => {
             if (rawFee === null) {
               delete holdingFeePct[fk];
-            } else if (rawFee !== undefined && Number.isFinite(Number(rawFee))) {
-              holdingFeePct[fk] = Math.max(0, Number(rawFee));
+            } else if (rawFee !== undefined && typeof rawFee !== "boolean" && Number.isFinite(Number(rawFee))) {
+              holdingFeePct[fk] = Math.max(0, Math.min(20, Number(rawFee)));
             }
           });
         }
@@ -402,10 +409,19 @@
         simOptimismMultiplier = snap.simOptimismMultiplier != null ? Math.max(-2.0, Math.min(2.0, Number(snap.simOptimismMultiplier))) : 1.0;
         if (typeof updateSimOptimismDOM === "function") updateSimOptimismDOM();
 
-        simMarriedFilingJointly = null;
-        simMinTaxBracketFloor = null;
-        const _ms0 = Math.max(18, Math.min(100, Math.round(Number((INV0 && INV0.milestone_age) || 85))));
-        const _ms1 = Math.max(18, Math.min(100, Math.round(Number((INV1 && INV1.milestone_age) || 85))));
+        simMarriedFilingJointly = typeof snap.simMarriedFilingJointly === "boolean" ? snap.simMarriedFilingJointly : null;
+        if (snap.simMinTaxBracketFloor != null && String(snap.simMinTaxBracketFloor).trim() !== "") {
+          const _fkSnap = String(snap.simMinTaxBracketFloor).trim().toLowerCase().replace(/%/g, "");
+          simMinTaxBracketFloor = (_fkSnap in FLOOR_TAXABLE_STARTS_MFJ) ? _fkSnap : null;
+        } else {
+          simMinTaxBracketFloor = null;
+        }
+        const _famsForCap = Array.isArray(PROJECT_CFG.family_members) ? PROJECT_CFG.family_members : [];
+        const _ssnFamsForCap = _famsForCap.filter(m => m && m.is_ssn_contributor);
+        const _capSrc0 = _ssnFamsForCap[0] || INV0 || _famsForCap[0];
+        const _capSrc1 = _ssnFamsForCap[1] || INV1 || _famsForCap[1];
+        const _ms0 = Math.max(18, Math.min(100, Math.round(Number((_capSrc0 && _capSrc0.milestone_age) || 85))));
+        const _ms1 = Math.max(18, Math.min(100, Math.round(Number((_capSrc1 && _capSrc1.milestone_age) || 85))));
         simInvestor1RetirementAge = (snap.simInvestor1RetirementAge != null && typeof snap.simInvestor1RetirementAge !== "boolean" && Number.isFinite(Number(snap.simInvestor1RetirementAge)))
           ? Math.max(18, Math.min(_ms0, Math.round(Number(snap.simInvestor1RetirementAge))))
           : null;
@@ -456,16 +472,34 @@
         if (swOnBtn) swOnBtn.classList.toggle("active", simIncludeScheduledActions);
 
         simBearShield = snap.simBearShield != null ? Boolean(snap.simBearShield) : true;
-        simOrderPreset = snap.simOrderPreset || "tax_optimal";
+        const _rawOrdPreset = String(snap.simOrderPreset || "tax_optimal").trim().toLowerCase();
+        simOrderPreset = ["concentrated_first", "primary_first", "single_stock_first"].includes(_rawOrdPreset)
+          ? "goog_first"
+          : (snap.simOrderPreset || "tax_optimal");
+        if (snap.simScaleMode && ["auto", "log", "linear"].includes(String(snap.simScaleMode))) {
+          simScaleMode = String(snap.simScaleMode);
+        }
         const validIds = new Set(SIM_ASSETS.map(a => a.id));
-        if (Array.isArray(snap.simAssetOrder) && snap.simAssetOrder.length > 0) {
+        const hasExplicitOrder = Array.isArray(snap.simAssetOrder) && snap.simAssetOrder.length > 0 && !snap.__recomputePresetOrder;
+        if (hasExplicitOrder) {
           const filtered = snap.simAssetOrder.filter(id => validIds.has(id));
           SIM_ASSETS.forEach(a => {
             if (!filtered.includes(a.id)) filtered.push(a.id);
           });
           simAssetOrder = filtered;
+        } else if (simOrderPreset === "heir_legacy" && typeof buildHeirLegacyOrder === "function") {
+          simAssetOrder = buildHeirLegacyOrder();
+        } else if (simOrderPreset === "goog_first" || simOrderPreset === "non_goog_first") {
+          const isSS = a => resolveSimAssetForecast(a).risk_class === "single_stock" || a.bucket === "goog";
+          simAssetOrder = [...SIM_ASSETS].sort((a, b) => {
+            const sa = isSS(a), sb = isSS(b);
+            if (sa !== sb) return simOrderPreset === "goog_first" ? (sa ? -1 : 1) : (!sa ? -1 : 1);
+            return (a.default_rank || 999) - (b.default_rank || 999) || String(a.id).localeCompare(String(b.id));
+          }).map(a => a.id);
+        } else if (simOrderPreset === "auto_optimal" && typeof findAutoOptimizedOrder === "function") {
+          simAssetOrder = findAutoOptimizedOrder();
         } else {
-          simAssetOrder = [...SIM_ASSETS].sort((a, b) => a.default_rank - b.default_rank).map(a => a.id);
+          simAssetOrder = [...SIM_ASSETS].sort((a, b) => (a.default_rank || 999) - (b.default_rank || 999) || String(a.id).localeCompare(String(b.id))).map(a => a.id);
         }
         updateSimOrderPresetButtons();
 
@@ -503,7 +537,8 @@
           mcSimulations = 500;
           mcSuccessThresholdUsd = Math.max(0, Math.round(Number(snap.mcSuccessThresholdUsd ?? 0)));
           cohortCenterMode = snap.cohortCenterMode === "raw" ? "raw" : "anchor";
-          cohortInflationMode = "real_cpi";
+          const _rawCim = String(snap.cohortInflationMode || "real_cpi").trim().toLowerCase();
+          cohortInflationMode = (_rawCim === "flat" || _rawCim === "nominal") ? "flat" : "real_cpi";
           cohortStartFrom = snap.cohortStartFrom != null && Number(snap.cohortStartFrom) >= 0 ? Math.round(Number(snap.cohortStartFrom)) : -1;
           if (typeof syncSimModelControls === "function") syncSimModelControls();
         }
@@ -565,11 +600,14 @@
         const deflatorAt = idx => Math.pow(1 + (Number(simInflationPct) || 0) / 100, idx / 12);
 
         // Determine Y max in Today's $
-        // DESIGN INTENT (`DA2-10b` — coupled with `render_model_snapshot_jpg` in `advisorbot_server.py`):
-        // Ensure `HIST_LAST_RESULT` is hydrated on demand when `simActiveModel === "historical"` so both
-        // Monte Carlo (`range`) and Historical Cohorts (`historical`) snapshots render quantile fan bands + P50!
-        if (simActiveModel === "historical" && !HIST_LAST_RESULT && typeof getCohortResult === "function") {
-          try { getCohortResult(); } catch (_e) {}
+        // DESIGN INTENT (`DA2-10b` + `M-9` — coupled with `render_model_snapshot_jpg` in `advisorbot_server.py`):
+        // Ensure `MC_LAST_RESULT` / `HIST_LAST_RESULT` and `_repBars` match the current input signature on demand!
+        if (simActiveModel === "range" && typeof getMcResult === "function") {
+          const staleMc = !MC_LAST_RESULT || (typeof simMcInputsSig === "function" && typeof _mcResultSig !== "undefined" && _mcResultSig !== simMcInputsSig());
+          if (staleMc) { try { getMcResult(); } catch (_e) {} }
+        } else if (simActiveModel === "historical" && typeof getCohortResult === "function") {
+          const staleCoh = !HIST_LAST_RESULT || (typeof cohortInputsSig === "function" && typeof _cohortResultSig !== "undefined" && _cohortResultSig !== cohortInputsSig());
+          if (staleCoh) { try { getCohortResult(); } catch (_e) {} }
         }
         let maxVal = 1_000_000;
         if (simActiveModel === "range" && MC_LAST_RESULT && Array.isArray(MC_LAST_RESULT.p90)) {
@@ -677,12 +715,15 @@
         const order = rawOrder.slice().reverse();
         const bw = Math.max(2, plotW / bars.length);
         const isFan = (simActiveModel === "range" && MC_LAST_RESULT) || (simActiveModel === "historical" && HIST_LAST_RESULT);
+        const repBarsSnap = (simActiveModel === "range" && typeof _mcResult === "object" && _mcResult && Array.isArray(_mcResult._repBars))
+          ? _mcResult._repBars
+          : ((simActiveModel === "historical" && typeof _cohortResult === "object" && _cohortResult && Array.isArray(_cohortResult._repBars)) ? _cohortResult._repBars : null);
 
         ctx.save();
         ctx.globalAlpha = isFan ? 0.40 : 0.92;
         for (let i = 0; i < bars.length; i++) {
-          const b = bars[i];
-          const defl = deflatorAt(i);
+          const b = (repBarsSnap && repBarsSnap[i]) ? repBarsSnap[i] : bars[i];
+          const defl = (b && Number(b.deflator) > 0) ? Number(b.deflator) : deflatorAt(i);
           const x = padL + (i / Math.max(1, bars.length - 1)) * plotW - bw / 2;
           const aVals = b.assetVals || b.balances || {};
           let cumVal = 0;
@@ -1884,7 +1925,7 @@
       }[String(tw || "taxable").toLowerCase()] || tw || "Taxable");
       const _fmtPresetLbl = p => ({
         tax_optimal: "Tax-Optimal", auto_optimal: "Auto-Optimize", heir_legacy: "Heir Legacy (§1014)",
-        goog_first: "Concentrated First", custom: "Custom Order",
+        goog_first: "Concentrated First", concentrated_first: "Concentrated First", custom: "Custom Order",
       }[String(p || "tax_optimal").toLowerCase()] || p || "Tax-Optimal");
       const _fmtStressLbl = sc => ({
         none: "None", gfc2008: "2008 Global Financial Crisis", dotcom2000: "2000 Dot-com Crash",
@@ -3938,18 +3979,38 @@
 
     function _mergeSettingsPatch(cur, patch) {
       const merged = Object.assign({}, cur, patch);
+      delete merged.__replaceMaps;
+      if (patch && Object.prototype.hasOwnProperty.call(patch, "simOrderPreset") && !Object.prototype.hasOwnProperty.call(patch, "simAssetOrder")) {
+        merged.__recomputePresetOrder = true;
+      }
+      const replaceSet = new Set(Array.isArray(patch && patch.__replaceMaps) ? patch.__replaceMaps : []);
       const nestedMapKeys = ["holdingForecasts", "holdingHalfLives", "holdingFeePct", "simMemberRetirementAges"];
       for (const mk of nestedMapKeys) {
         if (patch && Object.prototype.hasOwnProperty.call(patch, mk) && patch[mk] && typeof patch[mk] === "object" && !Array.isArray(patch[mk])) {
+          const patchEntries = Object.entries(patch[mk]);
+          if (patchEntries.length === 0 || replaceSet.has(mk)) {
+            const cleanMap = (mk === "holdingFeePct" && patchEntries.length === 0 && typeof _buildBaseHoldingFeePct === "function")
+              ? _buildBaseHoldingFeePct()
+              : {};
+            patchEntries.forEach(([k, v]) => {
+              if (v !== null && v !== undefined) cleanMap[k] = v;
+            });
+            merged[mk] = cleanMap;
+            continue;
+          }
           const baseMap = (cur && cur[mk] && typeof cur[mk] === "object" && !Array.isArray(cur[mk]))
             ? cur[mk]
             : (mk === "holdingFeePct" && typeof holdingFeePct === "object" && holdingFeePct ? holdingFeePct : {});
           const nextMap = Object.assign({}, baseMap);
-          Object.entries(patch[mk]).forEach(([k, v]) => {
+          patchEntries.forEach(([k, v]) => {
             if (v === null) {
               delete nextMap[k];
             } else if (mk === "holdingForecasts" && v && typeof v === "object" && baseMap[k] && typeof baseMap[k] === "object") {
-              nextMap[k] = Object.assign({}, baseMap[k], v);
+              const combined = Object.assign({}, baseMap[k], v);
+              if (Object.prototype.hasOwnProperty.call(v, "growth_pct") && !Object.prototype.hasOwnProperty.call(v, "use_reference")) {
+                delete combined.use_reference;
+              }
+              nextMap[k] = combined;
             } else {
               nextMap[k] = v;
             }
@@ -4462,8 +4523,11 @@
     }
 
     function syncSimTaxControls() {
-      simMarriedFilingJointly = null;
-      simMinTaxBracketFloor = null;
+      if (typeof simMarriedFilingJointly !== "boolean") simMarriedFilingJointly = null;
+      if (simMinTaxBracketFloor != null) {
+        const fk = String(simMinTaxBracketFloor).trim().toLowerCase().replace(/%/g, "");
+        simMinTaxBracketFloor = (fk in FLOOR_TAXABLE_STARTS_MFJ) ? fk : null;
+      }
       if (typeof updateSimBaselineSummary === "function") updateSimBaselineSummary();
     }
     window.syncSimTaxControls = syncSimTaxControls;

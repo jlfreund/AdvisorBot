@@ -2058,7 +2058,7 @@ def _build_montecarlo_data(primary_symbol: str = "", db: PortfolioDB | None = No
     """
     from valuation.simulator import _mc_load_weekly_pairs, _mc_realized_stats
 
-    pairs = _mc_load_weekly_pairs(primary_symbol=primary_symbol, db=db)
+    pairs = _mc_load_weekly_pairs(primary_symbol=primary_symbol, db=db, fallback_to_bench=True)
     out: dict[str, Any] = {"hist_pairs": [[round(g, 6), round(b, 6)] for g, b in pairs]}
     out.update(_mc_realized_stats(primary_symbol=primary_symbol, db=db))
     return out
