@@ -1412,6 +1412,7 @@ def resolve_asset_forecast(
         "expense_ratio_pct": er,
         "fee_pct": adv_fee,
         "is_override": bool(resolved.get("is_override")),
+        "use_reference": bool(resolved.get("use_reference")),
         "risk_overridden": bool(resolved.get("risk_overridden")),
     }
 
@@ -1599,6 +1600,56 @@ def _holding_return_curve(
     return _curve
 
 
+def _holding_reference_growth(asset: dict[str, Any]) -> float:
+    entries, _ = _holding_evidence_by_tier(asset)
+    if entries:
+        return float(entries[0]["projected_return_pct"])
+    if asset.get("ref_growth_pct") is not None:
+        return float(asset["ref_growth_pct"])
+    return float(asset.get("default_growth_pct") or 0.0)
+
+
+def _default_holding_half_life(
+    asset: dict[str, Any],
+    fc: dict[str, Any],
+    today_iso: str = "",
+) -> int:
+    from settings import FLAT_HALF_LIFE_YEARS
+
+    if not fc.get("is_override") or fc.get("use_reference"):
+        return 5
+    target = _holding_fade_target(asset, today_iso)
+    if target is None:
+        return 5
+    base_gp = float(fc.get("base_growth_pct", fc.get("growth_pct", 0.0)))
+    ref_gp = _holding_reference_growth(asset)
+    if base_gp <= target + 1e-6 and base_gp < ref_gp - 0.01:
+        return FLAT_HALF_LIFE_YEARS
+    return 5
+
+
+def _effective_multiplied_curve_rate(
+    raw_rate: float,
+    base_start: float,
+    eq_floor: float | None,
+    mult: float,
+) -> float:
+    """
+    Harmonize half-life mean-reversion with `simOptimismMultiplier` (`0 < mult < 1`):
+    when a holding starts above its long-run equilibrium `eq_floor` (e.g. +22.2% Tier-1 -> +8.5% Tier-3),
+    scaling Year-1 down to `eff_start = base_start * mult` decays smoothly toward `min(eff_start, eq_floor)`
+    rather than applying a second haircut on top of the already-decayed Year-40 equilibrium rate.
+    """
+    if mult <= 0.0:
+        return 0.0
+    if mult >= 1.0 or eq_floor is None or base_start <= eq_floor or raw_rate >= base_start:
+        return raw_rate * mult
+    eff_start = base_start * mult
+    floor_rate = min(eff_start, eq_floor)
+    t = max(0.0, (raw_rate - eq_floor) / (base_start - eq_floor))
+    return floor_rate + (eff_start - floor_rate) * t
+
+
 def _build_year_rate_adjuster(assets, settings, primary_sym, mc=None, today_iso: str = ""):
     """Recenter annual gross draws on the year's forecast, preserving shocks and fees."""
     years_by_key = settings.get("holdingHalfLives") or {}
@@ -1616,10 +1667,12 @@ def _build_year_rate_adjuster(assets, settings, primary_sym, mc=None, today_iso:
         if forced is not None or fc["growth_multiplier"] == 0 or (fc["risk_class"] == "cash_fixed" and (fc.get("risk_overridden") or lock_yrs == 0)):
             continue
         key = a.get("forecast_key") or a["id"]
+        default_hl = _default_holding_half_life(a, fc, today_iso)
         years = next((years_by_key[k] for k in [key, *(a.get("parent_forecast_keys") or [])]
-                      if k in years_by_key), 5)
-        curve_fn = _holding_return_curve(a, fc["base_growth_pct"], years, today_iso, hf, years_by_key)
-        curves.append((a["id"], fc["growth_pct"] / 100, fc["expense_ratio_pct"] / 100, fc["growth_multiplier"], curve_fn))
+                      if k in years_by_key), default_hl)
+        base_start = float(fc["base_growth_pct"])
+        curve_fn = _holding_return_curve(a, base_start, years, today_iso, hf, years_by_key)
+        curves.append((a["id"], fc["growth_pct"] / 100, fc["expense_ratio_pct"] / 100, fc["growth_multiplier"], base_start, target, curve_fn))
 
     factors = {}
     last = {}
@@ -1630,9 +1683,9 @@ def _build_year_rate_adjuster(assets, settings, primary_sym, mc=None, today_iso:
             return last[year][1]
         if year not in factors:
             factors[year] = []
-            for aid, start, fee, multiplier, curve_fn in curves:
-                rate = curve_fn(year)
-                factors[year].append((aid, fee, (1 + rate * multiplier / 100) / (1 + start)))
+            for aid, start, fee, multiplier, base_start, eq_floor, curve_fn in curves:
+                eff_rate_pct = _effective_multiplied_curve_rate(curve_fn(year), base_start, eq_floor, multiplier)
+                factors[year].append((aid, fee, (1 + eff_rate_pct / 100) / (1 + start)))
         out = rates.copy()
         for aid, fee, ratio in factors[year]:
             if ratio != 1 and aid in rates:
@@ -3616,6 +3669,7 @@ def _step_sim_month(
     monthly_yield_tax = 0.0
     tot_loss_sheltered = 0.0
     tot_tax_saved = 0.0
+    vested_growth_gain = 0.0
     for a in sim_assets:
         is_unv = bool(a.get("is_unvested_goog"))
         if is_unv and not include_unvested:
@@ -3686,6 +3740,8 @@ def _step_sim_month(
                             ytd["vest_ord"] = float(ytd.get("vest_ord") or 0.0) + gross_vest
                     else:
                         any_unvested = True
+                else:
+                    vested_growth_gain += new_v - tv
                 v_sum += new_v
                 b_sum += t["costBasis"]
             st["val"] = v_sum
@@ -3696,6 +3752,7 @@ def _step_sim_month(
             st["val"] = old_v * (1.0 + r)
             gain = st["val"] - old_v
             growth_gain += gain
+            vested_growth_gain += gain
             tm_a = a.get("tax_model")
             # DA-A02 / DA-C06 / DA-A07 (User Decision A7 — Ongoing Yield Tax):
             # - `MUNI`: Coupon steps up `costBasis` tax-free, but feeds `ytd["muni_int"]` because IRC §86(b)(2)(B)
@@ -4280,8 +4337,11 @@ def _step_sim_month(
                 event["taxPaid"] += event_pool_tax * (pooled / initial_event_pool)
 
     total_target_burn = target_net_burn + sched_withdraw_nom
+    monthly_vested_inflow = sum(vested_by_asset.values()) if vested_by_asset else 0.0
     return {
         "growthGain": growth_gain,
+        "vestedGrowthGain": vested_growth_gain,
+        "monthlyVestedInflow": monthly_vested_inflow,
         "monthlyBurn": tot_net_proceeds,
         "targetMonthlyBurn": total_target_burn,
         "unmetNetBurn": max(0.0, total_target_burn - tot_net_proceeds),
@@ -5325,7 +5385,19 @@ def optimize_sim_asset_order(
             first_yo, last_yo = all_y_opt[0], all_y_opt[-1]
             cm_opt = str(settings.get("cohortCenterMode") or "anchor").strip().lower()
             im_opt = str(settings.get("cohortInflationMode") or "real_cpi").strip().lower()
-            by_yr_rates = _build_cohort_asset_monthly_rates(sim_assets, settings, primary_sym, all_y_opt, hist_opt_ydata, cm_opt)
+            from_yo = max(first_yo, int(settings.get("cohortStartFrom") or first_yo))
+            by_yr_rates = _build_cohort_asset_monthly_rates(
+                sim_assets,
+                settings,
+                primary_sym,
+                all_y_opt,
+                hist_opt_ydata,
+                cm_opt,
+                start_year_from=from_yo,
+                start_year_to=last_yo,
+                horizon_months=milestone_idx,
+                inflation_mode=im_opt,
+            )
             for yk in all_y_opt:
                 rw = hist_opt_ydata[yk]
                 hist_opt_cy_rates[yk] = by_yr_rates[yk]
@@ -5345,7 +5417,6 @@ def optimize_sim_asset_order(
                     if inc_ssn else 0.0
                 )
             anchors = [1929, 1966, 1973, 2000]
-            from_yo = max(first_yo, int(settings.get("cohortStartFrom") or first_yo))
             chosen_y = [y for y in anchors if from_yo <= y <= last_yo - 5]
             if len(chosen_y) < 3:
                 chosen_y = [y for y in all_y_opt[::max(1, len(all_y_opt) // 4)] if y >= from_yo and (last_yo - y + 1) * 12 >= 60][:4]
@@ -5912,6 +5983,14 @@ def run_simulation(
     cum_ssn_net = 0.0
     cum_work_contrib = 0.0
     cum_real_work_contrib = 0.0
+    cum_vested_inflow = 0.0
+    cum_real_vested_inflow = 0.0
+    cum_sched_deposit = 0.0
+    cum_real_sched_deposit = 0.0
+    cum_vested_growth_nom = 0.0
+    cum_outflows_nom = 0.0
+    cum_real_outflows = 0.0
+    prev_total_val = 0.0
 
     for m in range(0, SIM_TOTAL_MONTHS + 1):
         tot_m = start_year * 12 + start_month0 + m
@@ -5980,8 +6059,21 @@ def run_simulation(
             cum_ssn_net += step_res["ssnNetMo"]
             cum_work_contrib += step_res["monthlyWorkContrib"]
             cum_real_work_contrib += step_res["monthlyWorkContrib"] / deflator
+            cum_vested_inflow += step_res["monthlyVestedInflow"]
+            cum_real_vested_inflow += step_res["monthlyVestedInflow"] / deflator
+            cum_sched_deposit += step_res["schedDepositNom"]
+            cum_real_sched_deposit += step_res["schedDepositNom"] / deflator
+            cum_vested_growth_nom += step_res["vestedGrowthGain"]
 
         sums = _summarize_state_buckets(sim_assets, state_map, inc_unv)
+        if m == 0:
+            prev_total_val = sums["totalVal"]
+        else:
+            inflow_m = step_res["monthlyVestedInflow"] + step_res["monthlyWorkContrib"] + step_res["schedDepositNom"]
+            outflow_m = max(0.0, prev_total_val + inflow_m + step_res["vestedGrowthGain"] - sums["totalVal"])
+            cum_outflows_nom += outflow_m
+            cum_real_outflows += outflow_m / deflator
+            prev_total_val = sums["totalVal"]
         if m > 0 and (sums["totalVal"] <= 1.0 or step_res["unmetNetBurn"] > 1.0) and depleted_at is None:
             depleted_at = {
                 "monthIdx": m,
@@ -6012,6 +6104,16 @@ def run_simulation(
                 "monthlyPaycheckOffset": step_res["monthlyPaycheckOffset"],
                 "cumWorkContrib": cum_work_contrib,
                 "cumRealWorkContrib": cum_real_work_contrib,
+                "monthlyVestedInflow": step_res["monthlyVestedInflow"] if m > 0 else 0.0,
+                "cumVestedInflow": cum_vested_inflow,
+                "cumRealVestedInflow": cum_real_vested_inflow,
+                "cumSchedDeposit": cum_sched_deposit,
+                "cumRealSchedDeposit": cum_real_sched_deposit,
+                "cumInflowsNom": cum_vested_inflow + cum_work_contrib + cum_sched_deposit,
+                "cumRealInflows": cum_real_vested_inflow + cum_real_work_contrib + cum_real_sched_deposit,
+                "cumOutflowsNom": cum_outflows_nom,
+                "cumRealOutflows": cum_real_outflows,
+                "cumVestedGrowthNom": cum_vested_growth_nom,
                 "schedWithdrawNom": step_res["schedWithdrawNom"] if m > 0 else 0.0,
                 "schedWithdrawReal": step_res["schedWithdrawReal"] if m > 0 else 0.0,
                 "schedDepositNom": step_res["schedDepositNom"] if m > 0 else 0.0,
@@ -6849,6 +6951,53 @@ def run_monte_carlo(
     }
 
 
+def _compute_cohort_year_weights(
+    all_years: list[int],
+    start_year_from: int | None = None,
+    start_year_to: int | None = None,
+    horizon_months: int = SIM_TOTAL_MONTHS,
+) -> dict[int, float]:
+    """
+    Compute exact cohort-month participation weights across active cohorts `[y_from .. y_to]`.
+    Eliminates both out-of-window demeaning leakage (e.g. 1929-1932 when `cohortStartFrom=1947`)
+    and 40x middle-decade overlap drift relative to unweighted 1929-2025 arithmetic averages.
+    """
+    if not all_years:
+        return {}
+    first_y, last_y = all_years[0], all_years[-1]
+    yf = max(first_y, int(start_year_from)) if start_year_from is not None else first_y
+    yt = min(last_y, int(start_year_to)) if start_year_to is not None else last_y
+    h_mo = max(12, int(horizon_months))
+    weights: dict[int, float] = {y: 0.0 for y in all_years}
+    tot = 0.0
+    for Y in range(yf, yt + 1):
+        avail_years = last_y - Y + 1
+        run_months = min(h_mo, avail_years * 12)
+        if run_months < 12:
+            continue
+        full_yrs = run_months // 12
+        rem_mo = run_months % 12
+        for off in range(full_yrs):
+            hy = min(last_y, Y + off)
+            if hy in weights:
+                weights[hy] += 12.0
+                tot += 12.0
+        if rem_mo > 0:
+            hy = min(last_y, Y + full_yrs)
+            if hy in weights:
+                weights[hy] += float(rem_mo)
+                tot += float(rem_mo)
+    if tot <= 0.0:
+        active_ys = [y for y in all_years if yf <= y <= last_y] or list(all_years)
+        uw = 1.0 / len(active_ys)
+        for y in active_ys:
+            weights[y] = uw
+    else:
+        for y in all_years:
+            weights[y] /= tot
+    return weights
+
+
 def _build_cohort_asset_monthly_rates(
     sim_assets: list[dict[str, Any]],
     eff: dict[str, Any],
@@ -6856,6 +7005,11 @@ def _build_cohort_asset_monthly_rates(
     all_years: list[int],
     ydata: dict[int, dict[str, Any]],
     center_mode: str,
+    *,
+    start_year_from: int | None = None,
+    start_year_to: int | None = None,
+    horizon_months: int = SIM_TOTAL_MONTHS,
+    inflation_mode: str = "real_cpi",
 ) -> dict[int, dict[str, float]]:
     """
     DA-C05 (Topic B) 3-Tier Historical Cohort Specificity Cascade:
@@ -6863,6 +7017,10 @@ def _build_cohort_asset_monthly_rates(
       Tier 2: Contractual pre-maturity fixed rate (MYGA/CD) and structural cap/buffer payoff (RILA/FIA).
       Tier 3: 1929–2025 asset-class total-return series (`sp_total_ret_pct`, `ust_10y_ret_pct`,
               `tbill_3m_pct`, `gold_ret_pct`) scaled by each holding's own realized `beta_spy` / `vol_pct`.
+    When `center_mode == "anchor"`, demeans historical shocks using exact active-cohort participation
+    weights (`_compute_cohort_year_weights`), and in `inflation_mode == "real_cpi"` anchors real
+    log-returns (`ln(1 + r_y) - ln(1 + cpi_y)`) to `ln(1 + g) - ln(1 + simInflationPct)` so historical
+    stagflation/deflation regimes and overlapping cohorts never introduce phantom drift.
     Returns `{hist_year: {asset_id: monthly_rate}}`.
     """
     n_all = len(all_years)
@@ -6877,6 +7035,20 @@ def _build_cohort_asset_monthly_rates(
         else 0.18
     )
     mean_log_sp_tot = sum(math.log(max(0.01, 1.0 + sp_tot_map[y])) for y in all_years) / n_all
+
+    year_weights = _compute_cohort_year_weights(
+        all_years,
+        start_year_from=start_year_from,
+        start_year_to=start_year_to,
+        horizon_months=horizon_months,
+    )
+    use_real_cpi = str(inflation_mode or "real_cpi").strip().lower() == "real_cpi"
+    ref_inf_dec = float(eff.get("simInflationPct", 3.0)) / 100.0
+    ref_inf_log = math.log(max(0.01, 1.0 + ref_inf_dec))
+    cpi_log_map: dict[int, float] = {
+        y: math.log(max(0.01, 1.0 + float(ydata[y].get("inflation_pct", 0.0)) / 100.0))
+        for y in all_years
+    }
 
     by_year_out: dict[int, dict[str, float]] = {y: {} for y in all_years}
 
@@ -6949,14 +7121,29 @@ def _build_cohort_asset_monthly_rates(
                 k_h = (hv / 100.0) / max(0.08, sd_sp_tot)
                 raw_series[y] = math.exp(mean_log_sp_tot + k_h * (math.log(max(0.01, 1.0 + sp_r)) - mean_log_sp_tot)) - 1.0
 
-        avg_log = sum(math.log(max(0.01, 1.0 + raw_series[y])) for y in all_years) / n_all
-        for y in all_years:
-            if center_mode == "anchor":
-                inn_y = math.log(max(0.01, 1.0 + raw_series[y])) - avg_log
-                net_ann = (math.exp(m_log + inn_y) - 1.0) - er_dec
+        if center_mode == "anchor":
+            if use_real_cpi:
+                real_logs = {
+                    y: math.log(max(0.01, 1.0 + raw_series[y])) - cpi_log_map[y]
+                    for y in all_years
+                }
+                avg_real_log = sum(year_weights[y] * real_logs[y] for y in all_years)
+                m_real_log = m_log - ref_inf_log
+                for y in all_years:
+                    inn_real_y = real_logs[y] - avg_real_log
+                    net_ann = (math.exp(m_real_log + cpi_log_map[y] + inn_real_y) - 1.0) - er_dec
+                    by_year_out[y][aid] = math.pow(1.0 + max(-0.9999, net_ann), 1.0 / 12.0) - 1.0
             else:
+                nom_logs = {y: math.log(max(0.01, 1.0 + raw_series[y])) for y in all_years}
+                avg_nom_log = sum(year_weights[y] * nom_logs[y] for y in all_years)
+                for y in all_years:
+                    inn_y = nom_logs[y] - avg_nom_log
+                    net_ann = (math.exp(m_log + inn_y) - 1.0) - er_dec
+                    by_year_out[y][aid] = math.pow(1.0 + max(-0.9999, net_ann), 1.0 / 12.0) - 1.0
+        else:
+            for y in all_years:
                 net_ann = raw_series[y] - er_dec
-            by_year_out[y][aid] = math.pow(1.0 + max(-0.9999, net_ann), 1.0 / 12.0) - 1.0
+                by_year_out[y][aid] = math.pow(1.0 + max(-0.9999, net_ann), 1.0 / 12.0) - 1.0
 
     return by_year_out
 
@@ -7021,9 +7208,21 @@ def run_historical_cohorts(
     def _ss_ret(c: dict[str, Any]) -> float:
         return float(c.get("single_stock_ret_pct", c.get("goog_ret_pct", 0.0)))
 
+    y_from = max(first_y, int(opts.get("start_year_from", eff.get("cohortStartFrom", first_y))))
+    y_to = min(last_y, int(opts.get("start_year_to", last_y)))
+
     adjust_year = _build_year_rate_adjuster(sim_assets, eff, primary_sym, today_iso=today_iso)
     by_year_asset_rates = _build_cohort_asset_monthly_rates(
-        sim_assets, eff, primary_sym, all_years, ydata, center_mode
+        sim_assets,
+        eff,
+        primary_sym,
+        all_years,
+        ydata,
+        center_mode,
+        start_year_from=y_from,
+        start_year_to=y_to,
+        horizon_months=horizon,
+        inflation_mode=inflation_mode,
     )
 
     tax_cfg = build_tax_schedule_cfg(payload, eff)
@@ -7077,9 +7276,6 @@ def run_historical_cohorts(
     full_success = 0
     j85_cohorts = 0
     j85_success = 0
-
-    y_from = max(first_y, int(opts.get("start_year_from", eff.get("cohortStartFrom", first_y))))
-    y_to = min(last_y, int(opts.get("start_year_to", last_y)))
 
     use_bear_shield = bool(eff.get("simBearShield", True))
     bear_order = _compute_bear_shield_order(sim_assets, active_order) if use_bear_shield else active_order

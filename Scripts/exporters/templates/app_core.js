@@ -597,11 +597,13 @@
             inherited: cand !== key,
             inherited_from: cand === key ? null : cand,
             is_override: true,
+            use_reference: false,
             risk_overridden: false
           };
         }
         if (entry && typeof entry === "object") {
-          const rawGp = entry.use_reference || entry.growth_pct == null ? fallbackGrowth : Number(entry.growth_pct);
+          const useRef = Boolean(entry.use_reference);
+          const rawGp = useRef || entry.growth_pct == null ? fallbackGrowth : Number(entry.growth_pct);
           const gp = Number.isFinite(rawGp) ? Math.max(-20, Math.min(25, rawGp)) : Number(fallbackGrowth || 0);
           const rcRaw = String(entry.risk_class || fbRc).trim().toLowerCase();
           const rc = RISK_CLASSES_META[rcRaw] ? rcRaw : fbRc;
@@ -615,6 +617,7 @@
             inherited: cand !== key,
             inherited_from: cand === key ? null : cand,
             is_override: true,
+            use_reference: useRef,
             risk_overridden: riskOverridden
           };
         }
@@ -626,6 +629,7 @@
         inherited: false,
         inherited_from: null,
         is_override: false,
+        use_reference: false,
         risk_overridden: false
       };
     }
@@ -802,12 +806,39 @@
         .map(([k, n]) => [k, Math.max(1, Math.min(FLAT_HALF_LIFE_YEARS, Math.round(n)))]));
     }
 
-    function holdingHalfLife(item, parentsOnly = false, ybk = holdingHalfLives) {
+    function defaultHoldingHalfLife(item, resolvedFc = null) {
+      if (!item || item.is_hypothetical) return 5;
+      const isSim = Boolean(item.bucket != null || item.rate_model != null || item.cost_basis != null);
+      const fc = resolvedFc || ((isSim && typeof resolveSimAssetForecast === "function")
+        ? resolveSimAssetForecast(item)
+        : resolveHoldingForecast(item));
+      if (!fc || !fc.is_override || fc.use_reference) return 5;
+      const target = holdingFadeTarget(item);
+      if (target == null) return 5;
+      const baseGp = Number(fc.base_growth_pct ?? fc.growth_pct) || 0;
+      const refGp = Number(holdingReferenceGrowth(item) ?? 0);
+      if (baseGp <= target + 1e-6 && baseGp < refGp - 0.01) return FLAT_HALF_LIFE_YEARS;
+      return 5;
+    }
+
+    function holdingHalfLife(item, parentsOnly = false, ybk = holdingHalfLives, resolvedFc = null) {
       const map = ybk || {};
       const key = item.forecast_key || item.holding_key || item.id;
       const keys = [...(parentsOnly ? [] : [key]), ...(item.parent_forecast_keys || [])];
       for (const k of keys) if (map[k] != null) return map[k];
-      return 5;
+      return defaultHoldingHalfLife(item, resolvedFc);
+    }
+
+    function effectiveMultipliedCurveRate(rawRate, baseStart, eqFloor, mult) {
+      const m = Number(mult);
+      if (m <= 0.0) return 0.0;
+      if (m >= 1.0 || eqFloor == null || baseStart <= eqFloor || rawRate >= baseStart) {
+        return rawRate * m;
+      }
+      const effStart = baseStart * m;
+      const floorRate = Math.min(effStart, eqFloor);
+      const t = Math.max(0.0, (rawRate - eqFloor) / (baseStart - eqFloor));
+      return floorRate + (effStart - floorRate) * t;
     }
 
     const growthTierNames = ["", "Holding or contract rate", "Peer market index", "Long-run asset-class average"];
@@ -1050,7 +1081,14 @@
       if (forecast.inherited_from) lines.push(`Inherited scenario setting from ${escHtml(forecast.inherited_from)}.`);
       else if (forecast.is_override) lines.push(`Saved scenario setting: ${pct(base)}.`);
       if (forecast.growth_multiplier != null && forecast.growth_multiplier !== 1) {
-        lines.push(`Simulation only · ${pct(base)} × ${Number(forecast.growth_multiplier).toFixed(2)} = ${pct(forecast.growth_pct)} / year.`);
+        const multVal = Number(forecast.growth_multiplier);
+        const eqFloor = holdingFadeTarget(item);
+        const rawY40 = holdingReturnCurve(item, Number(base), effHalfLife, ybk)(39);
+        const effY40 = effectiveMultipliedCurveRate(rawY40, Number(base), eqFloor, multVal);
+        const y40Suffix = Math.abs(effY40 - Number(forecast.growth_pct)) >= 0.05
+          ? ` (Year 1; trends to ${pct(effY40)} by Year 40 without double-cutting equilibrium)`
+          : "";
+        lines.push(`Simulation only · ${pct(base)} × ${multVal.toFixed(2)} = ${pct(forecast.growth_pct)} / year${y40Suffix}.`);
       }
       if (forecast.expense_ratio_pct > 0) lines.push(`The simulator deducts fees of ${pct(forecast.expense_ratio_pct)} separately.`);
       if (item.is_hypothetical) lines.push("Hypothetical holding. Its editable scenario return has no observed market or statement history.");
@@ -1077,9 +1115,20 @@
       const keyToUse = editKey || (item && (item.holding_key || item.forecast_key || item.group_id || item.id)) || "";
       const fillPct = Math.max(0, Math.min(100, (Math.max(0, gp) / 25.0) * 100));
       const isHyp = isHypothetical || String(keyToUse).startsWith("hyp_");
+      let fadeHintHtml = "";
+      if (!isHyp && item && holdingFadeTarget(item) != null) {
+        const effHl = holdingHalfLife(item, false, holdingHalfLives, f);
+        if (effHl < FLAT_HALF_LIFE_YEARS) {
+          const y40Base = holdingReturnCurve(item, gp, effHl)(39);
+          if (Math.abs(y40Base - gp) >= 0.45) {
+            const y40Sign = y40Base > 0 ? "+" : "";
+            fadeHintHtml = `<div class="mdl-in-fade-hint mono has-tip" data-tip="${escHtml(tip)}">&rarr; ${y40Sign}${y40Base.toFixed(1)}% yr 40</div>`;
+          }
+        }
+      }
       return `<span class="mdl-in-capsule has-tip" data-tip="${escHtml(tip)}" data-sa-action="${isHyp ? "open-hyp" : "open-friendly"}" data-sa-key="${escHtml(keyToUse)}" data-sa-stop="1">` +
         `<span class="mdl-in-capsule-fill" style="width:${fillPct.toFixed(1)}%;"></span>` +
-        `<span class="mdl-in-capsule-txt">${sign}${gp.toFixed(2)}%</span></span>`;
+        `<span class="mdl-in-capsule-txt">${sign}${gp.toFixed(2)}%</span></span>${fadeHintHtml}`;
     }
 
     function computeWeightedPortfolioForecastPct() {
@@ -1150,8 +1199,20 @@
     }
 
     function applyFlatZeroForecasts() {
-      // DA-B09: Set market-variable holdings to 0.0% while preserving contractual fixed rates (MYGAs, CDs, fixed annuities).
+      // DA-B09: Set market-variable holdings to 0.0% flat across Years 1–40 while preserving contractual fixed rates (MYGAs, CDs, fixed annuities).
       holdingForecasts = defaultHoldingForecasts(0, 0, false);
+      const flatMap = {};
+      const prim = String(PRIMARY_SYMBOL || "").trim().toUpperCase();
+      if (prim) flatMap[prim] = FLAT_HALF_LIFE_YEARS;
+      (BASE_SIM_ASSETS || []).forEach(a => {
+        if (!a || !a.id) return;
+        const rm = String(a.rate_model || "").toLowerCase();
+        if (rm === "fixed" || String(a.return_source || "") === "CONTRACT_CREDITED_RATE") return;
+        const fk = a.forecast_key || a.id;
+        flatMap[fk] = FLAT_HALF_LIFE_YEARS;
+        if (a.id !== fk) flatMap[a.id] = FLAT_HALF_LIFE_YEARS;
+      });
+      holdingHalfLives = flatMap;
       futureGoogGrowthPct = 0.0;
       futureNonGoogGrowthPct = 0.0;
       syncSharedGrowthControls();

@@ -310,10 +310,12 @@ def resolve_holding_forecast(
                 "risk_class": rc_fb,
                 "inherited_from": None if cand == key else cand,
                 "is_override": True,
+                "use_reference": False,
                 "risk_overridden": False,
             }
         if isinstance(entry, dict):
-            gp_raw = fallback_growth_pct if entry.get("use_reference") else entry.get("growth_pct", fallback_growth_pct)
+            use_ref = bool(entry.get("use_reference"))
+            gp_raw = fallback_growth_pct if use_ref else entry.get("growth_pct", fallback_growth_pct)
             try:
                 gp = max(-20.0, min(25.0, float(gp_raw)))
             except (TypeError, ValueError):
@@ -334,6 +336,7 @@ def resolve_holding_forecast(
                 "vol_pct": vol_pct,
                 "inherited_from": None if cand == key else cand,
                 "is_override": True,
+                "use_reference": use_ref,
                 "risk_overridden": explicit_risk_flag,
             }
     return {
@@ -341,6 +344,7 @@ def resolve_holding_forecast(
         "risk_class": rc_fb,
         "inherited_from": None,
         "is_override": False,
+        "use_reference": False,
         "risk_overridden": False,
     }
 

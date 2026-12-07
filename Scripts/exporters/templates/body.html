@@ -471,7 +471,7 @@
             <div class="fn-forecast-path">
               <div id="fn-half-life-control" hidden>
                 <label for="fn-half-life">Return half-life · <output id="fn-half-life-years" for="fn-half-life">5 years</output></label>
-                <input id="fn-half-life" type="range" min="1" max="31" step="1" value="5" style="width:100%;accent-color:var(--mdl-input)" aria-describedby="fn-return-path" oninput="window._fnDraftHalfLife=Number(this.value);syncFnDialogForecastUI()" />
+                <input id="fn-half-life" type="range" min="1" max="31" step="1" value="5" style="width:100%;accent-color:var(--mdl-input)" aria-describedby="fn-return-path" oninput="window._fnHalfLifeTouched=true;window._fnDraftHalfLife=Number(this.value);syncFnDialogForecastUI()" />
               </div>
               <p id="fn-return-path" class="muted"></p>
               <figure id="fn-curve-chart" hidden aria-label="40-year projected annual return"></figure>

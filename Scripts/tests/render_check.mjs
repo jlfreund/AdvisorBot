@@ -160,6 +160,22 @@ async function auditForecastRows(page) {
     const fee = resolveSimAssetForecast(variable).expense_ratio_pct;
     if (Math.abs(annualNetPct - (2.75 * 0.45 - fee)) > 1e-8) throw Error('Monthly simulation used the wrong return');
 
+    // Verify 0% preset holds variable holdings flat across Years 1–40 (no upward mean-reversion drift)
+    slider.value = '1';
+    slider.dispatchEvent(new Event('input', {bubbles:true}));
+    document.getElementById('sim-all-zero-btn').click();
+    if (holdingHalfLife(variable) < FLAT_HALF_LIFE_YEARS) throw Error('0% preset failed to lock variable holding half-life to Flat');
+    const zeroYr39 = ((1 + buildYearRateAdjuster()(computeAssetMonthlyRates(), 39)[variable.id]) ** 12 - 1) * 100 + fee;
+    if (Math.abs(zeroYr39) > 1e-7) throw Error('0% preset drifted away from 0.0% at Year 40: ' + zeroYr39);
+    if (typeof showSimTooltip === 'function' && SIM_BARS.length > 24) {
+      showSimTooltip({clientX: 240, clientY: 240}, 24);
+      const tipTxt = document.getElementById('chart-tooltip')?.textContent || '';
+      if (!tipTxt.includes('Change Since Today') || !tipTxt.includes('Withdrawals & Taxes')) {
+        throw Error('Simulator hover tooltip missing Change Since Today attribution block');
+      }
+      if (typeof hideSimTooltip === 'function') hideSimTooltip();
+    }
+
     for (const mode of ['strategy', 'account', 'simulator']) {
       const sim = mode === 'simulator';
       holdingForecasts = Object.fromEntries(BASE_SIM_ASSETS.map(a => [a.forecast_key || a.id, {growth_pct: -13}]));

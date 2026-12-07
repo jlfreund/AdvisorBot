@@ -1980,8 +1980,22 @@
       }
     }
 
+    function _smartDialogDefaultHalfLife(h, draftGp) {
+      const parentHl = (h.parent_forecast_keys || []).map(pk => holdingHalfLives?.[pk]).find(v => v != null);
+      if (parentHl != null) return parentHl;
+      const target = holdingFadeTarget(h);
+      const refGp = Number(window._fnHoldingRefGrowthPct ?? holdingReferenceGrowth(h) ?? 0);
+      if (target != null && draftGp <= target + 1e-6 && draftGp < refGp - 0.01) {
+        return FLAT_HALF_LIFE_YEARS;
+      }
+      return 5;
+    }
+
     function setFnDialogGrowth(val, editingGrowthNumber = false) {
       window._fnDraftGrowthPct = editableHoldingGrowth(val);
+      if (!window._fnHalfLifeTouched) {
+        window._fnDraftHalfLife = _smartDialogDefaultHalfLife(window._activeFnHolding || {}, window._fnDraftGrowthPct);
+      }
       const noteEl = document.getElementById("fn-dlg-inherit-note");
       if (noteEl) {
         noteEl.textContent = "Explicit per-holding override for the active Scenario (saved on Save).";
@@ -1991,6 +2005,7 @@
 
     function applyFnDialogRefGrowth() {
       const refVal = Number(window._fnHoldingRefGrowthPct ?? 0) || 0;
+      window._fnHalfLifeTouched = false;
       setFnDialogGrowth(refVal);
     }
 
@@ -2021,6 +2036,8 @@
       window._fnDraftGrowthPct = editableHoldingGrowth(baseGp);
       window._fnDraftRiskClass = baseRc;
       window._fnDraftVolPct = baseVol;
+      window._fnHalfLifeTouched = false;
+      window._fnDraftHalfLife = _smartDialogDefaultHalfLife(h, window._fnDraftGrowthPct);
 
       const noteEl = document.getElementById("fn-dlg-inherit-note");
       if (noteEl) {
@@ -2411,6 +2428,7 @@
       const fk = h.forecast_key || `pos:${key}`;
       window._fnDraftGrowthPct = resolved.growth_pct;
       window._fnDraftHalfLife = holdingHalfLife(h);
+      window._fnHalfLifeTouched = Boolean(holdingHalfLives && Object.prototype.hasOwnProperty.call(holdingHalfLives, fk) && holdingHalfLives[fk] != null);
 
       const defRisk = RISK_CLASSES_META[h.default_risk_class] ? h.default_risk_class : "broad_equity";
       window._fnDraftRiskClass = defRisk; // Immutable ingested classification!
@@ -2803,19 +2821,6 @@
         && editableHoldingGrowth(window._fnDraftGrowthPct) === editableHoldingGrowth(prior.growth_pct)
         && Math.abs(window._fnDraftVolPct - (prior.vol_pct ?? window._fnHoldingRealizedVolPct ?? window._fnHoldingRefVolPct)) <= 0.051;
       if (resetMode) {
-        const parentKeys = Array.isArray(h.parent_forecast_keys) ? h.parent_forecast_keys : (h.parent_key ? [h.parent_key] : []);
-        const parentHasHalfLifeOverride = parentKeys.some(pk => pk && holdingHalfLives && Object.prototype.hasOwnProperty.call(holdingHalfLives, pk) && holdingHalfLives[pk] != null);
-        if (parentHasHalfLifeOverride) {
-          holdingHalfLives[fk] = 5;
-        } else {
-          delete holdingHalfLives[fk];
-        }
-      } else if (holdingFadeTarget(h) != null) {
-        const years = window._fnDraftHalfLife || 5;
-        if (years === holdingHalfLife(h, true)) delete holdingHalfLives[fk];
-        else holdingHalfLives[fk] = years;
-      }
-      if (resetMode) {
         if (holdingForecasts && typeof holdingForecasts === "object") {
           delete holdingForecasts[fk];
           if (h.holding_key) delete holdingForecasts[h.holding_key];
@@ -2858,6 +2863,19 @@
           fcObj.use_reference = true;
         }
         holdingForecasts[fk] = fcObj;
+      }
+      if (resetMode) {
+        const parentKeys = Array.isArray(h.parent_forecast_keys) ? h.parent_forecast_keys : (h.parent_key ? [h.parent_key] : []);
+        const parentHasHalfLifeOverride = parentKeys.some(pk => pk && holdingHalfLives && Object.prototype.hasOwnProperty.call(holdingHalfLives, pk) && holdingHalfLives[pk] != null);
+        if (parentHasHalfLifeOverride) {
+          holdingHalfLives[fk] = 5;
+        } else {
+          delete holdingHalfLives[fk];
+        }
+      } else if (holdingFadeTarget(h) != null) {
+        const years = window._fnDraftHalfLife || 5;
+        if (years === holdingHalfLife(h, true)) delete holdingHalfLives[fk];
+        else holdingHalfLives[fk] = years;
       }
       syncLegacyGrowthAliasesFromForecasts();
 

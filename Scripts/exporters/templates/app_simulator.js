@@ -52,6 +52,7 @@
         expense_ratio_pct: erPct,
         fee_pct: advFee,
         is_override: Boolean(resolved.is_override),
+        use_reference: Boolean(resolved.use_reference),
         risk_overridden: Boolean(resolved.risk_overridden),
       };
     }
@@ -61,14 +62,24 @@
     function buildYearRateAdjuster(mc = {}) {
       const curves = [];
       for (const a of SIM_ASSETS) {
-        if (holdingFadeTarget(a) == null) continue;
+        const eqFloor = holdingFadeTarget(a);
+        if (eqFloor == null) continue;
         const fc = resolveSimAssetForecast(a);
         const forced = fc.risk_class === "single_stock" ? mc.googExpectedPct ?? mc.singleStockExpectedPct
           : mc.nonGoogExpectedPct ?? mc.broadEquityExpectedPct;
         const lockYrs = contractualLockYears(a);
         if (forced != null || fc.growth_multiplier === 0 || (fc.risk_class === "cash_fixed" && (fc.risk_overridden || lockYrs === 0))) continue; // Explicit Monte Carlo test assumptions specify a constant mean.
-        const curve = holdingReturnCurve(a, fc.base_growth_pct);
-        curves.push({id: a.id, curve, mult: fc.growth_multiplier, start: fc.growth_pct / 100, fee: fc.expense_ratio_pct / 100});
+        const effHl = holdingHalfLife(a, false, holdingHalfLives, fc);
+        const curve = holdingReturnCurve(a, fc.base_growth_pct, effHl);
+        curves.push({
+          id: a.id,
+          curve,
+          mult: fc.growth_multiplier,
+          baseStart: fc.base_growth_pct,
+          eqFloor,
+          start: fc.growth_pct / 100,
+          fee: fc.expense_ratio_pct / 100,
+        });
       }
       const factors = [];
       const last = [];
@@ -76,7 +87,7 @@
         if (year <= 0 || !curves.length) return rates;
         if (last[year]?.input === rates) return last[year].output;
         const ratios = factors[year] || (factors[year] = curves.map(c =>
-          (1 + c.curve(year) * c.mult / 100) / (1 + c.start)));
+          (1 + effectiveMultipliedCurveRate(c.curve(year), c.baseStart, c.eqFloor, c.mult) / 100) / (1 + c.start)));
         const out = {...rates};
         curves.forEach((c, i) => {
           if (ratios[i] === 1 || rates[c.id] == null) return;
@@ -1478,6 +1489,7 @@
       let monthlyYieldTax = 0;
       let totLossSheltered = 0;
       let totTaxSaved = 0;
+      let vestedGrowthGain = 0;
       SIM_ASSETS.forEach(a => {
         if (a.is_unvested_goog && !simIncludeUnvested) return;
         const st = stateMap[a.id];
@@ -1531,6 +1543,8 @@
                   ytd.vest_ord = Number(ytd.vest_ord || 0.0) + grossVest;
                 }
               }
+            } else {
+              vestedGrowthGain += (t.val - oldV);
             }
             vSum += t.val;
             bSum += t.costBasis;
@@ -1542,6 +1556,7 @@
           st.val = oldV * (1.0 + r);
           const gain = st.val - oldV;
           growthGain += gain;
+          vestedGrowthGain += gain;
           if (a.tax_model === "MUNI" && gain > 0) {
             st.costBasis += gain;
             if (useProg && ytd) ytd.muni_int = (ytd.muni_int || 0) + gain;
@@ -2026,8 +2041,16 @@
         }
       }
 
+      let monthlyVestedInflow = 0;
+      for (const vid in vestedByAsset) {
+        if (Object.prototype.hasOwnProperty.call(vestedByAsset, vid)) {
+          monthlyVestedInflow += vestedByAsset[vid] || 0;
+        }
+      }
       return {
         growthGain,
+        vestedGrowthGain,
+        monthlyVestedInflow,
         monthlyBurn: totNetProceeds,
         targetMonthlyBurn: targetNetBurn + schedWithdrawNom,
         unmetNetBurn: Math.max(0, targetNetBurn + schedWithdrawNom - totNetProceeds),
@@ -3755,6 +3778,14 @@
       let cumSsnNet = 0;
       let cumWorkContrib = 0;
       let cumRealWorkContrib = 0;
+      let cumVestedInflow = 0;
+      let cumRealVestedInflow = 0;
+      let cumSchedDeposit = 0;
+      let cumRealSchedDeposit = 0;
+      let cumVestedGrowthNom = 0;
+      let cumOutflowsNom = 0;
+      let cumRealOutflows = 0;
+      let prevTotalVal = 0;
 
       for (let m = 0; m <= SIM_TOTAL_MONTHS; m++) {
         const totMonthsFromEpoch = startYear * 12 + startMonth0 + m;
@@ -3796,9 +3827,23 @@
           cumSsnNet += stepRes.ssnNetMo || 0;
           cumWorkContrib += stepRes.monthlyWorkContrib || 0;
           cumRealWorkContrib += (stepRes.monthlyWorkContrib || 0) / deflator;
+          cumVestedInflow += stepRes.monthlyVestedInflow || 0;
+          cumRealVestedInflow += (stepRes.monthlyVestedInflow || 0) / deflator;
+          cumSchedDeposit += stepRes.schedDepositNom || 0;
+          cumRealSchedDeposit += (stepRes.schedDepositNom || 0) / deflator;
+          cumVestedGrowthNom += stepRes.vestedGrowthGain || 0;
         }
 
         const sums = summarizeSimStateBuckets(stateMap);
+        if (m === 0) {
+          prevTotalVal = sums.totalVal;
+        } else {
+          const inflowM = (stepRes.monthlyVestedInflow || 0) + (stepRes.monthlyWorkContrib || 0) + (stepRes.schedDepositNom || 0);
+          const outflowM = Math.max(0, prevTotalVal + inflowM + (stepRes.vestedGrowthGain || 0) - sums.totalVal);
+          cumOutflowsNom += outflowM;
+          cumRealOutflows += outflowM / deflator;
+          prevTotalVal = sums.totalVal;
+        }
         if (m > 0 && (sums.totalVal <= 1.0 || (stepRes.unmetNetBurn || 0) > 1.0) && !depletedAtBar) {
           depletedAtBar = { monthIdx: m, iso, fullLbl, years: (m / 12.0).toFixed(1), yearsNum: m / 12.0 };
         }
@@ -3840,6 +3885,16 @@
           monthlyPaycheckOffset: stepRes.monthlyPaycheckOffset || 0,
           cumWorkContrib,
           cumRealWorkContrib,
+          monthlyVestedInflow: m > 0 ? (stepRes.monthlyVestedInflow || 0) : 0,
+          cumVestedInflow,
+          cumRealVestedInflow,
+          cumSchedDeposit,
+          cumRealSchedDeposit,
+          cumInflowsNom: cumVestedInflow + cumWorkContrib + cumSchedDeposit,
+          cumRealInflows: cumRealVestedInflow + cumRealWorkContrib + cumRealSchedDeposit,
+          cumOutflowsNom,
+          cumRealOutflows,
+          cumVestedGrowthNom,
           monthlyBurn: stepRes.monthlyBurn,
           monthlyTax: stepRes.monthlyTax,
           monthlyGrossSold: stepRes.monthlyGrossSold,
@@ -4712,7 +4767,8 @@
           histLastYo = allYOpt[allYOpt.length - 1];
           const cmOpt = String(cohortCenterMode || "anchor").trim().toLowerCase();
           const imOpt = String(cohortInflationMode || "real_cpi").trim().toLowerCase();
-          const byYrRates = buildCohortAssetMonthlyRates(allYOpt, ydataOpt, cmOpt);
+          const fromYo = Math.max(firstYo, Math.round(cohortStartFrom != null && cohortStartFrom >= 0 ? cohortStartFrom : firstYo));
+          const byYrRates = buildCohortAssetMonthlyRates(allYOpt, ydataOpt, cmOpt, fromYo, histLastYo, msTargetIdx, imOpt);
           for (const yk of allYOpt) {
             const rw = ydataOpt[yk];
             histOptCyRates[yk] = byYrRates[yk];
@@ -4733,7 +4789,6 @@
             );
           }
           const anchors = [1929, 1966, 1973, 2000];
-          const fromYo = Math.max(firstYo, Math.round(cohortStartFrom != null && cohortStartFrom >= 0 ? cohortStartFrom : firstYo));
           let chosenY = anchors.filter(y => y >= fromYo && y <= histLastYo - 5);
           if (chosenY.length < 3) {
             const step = Math.max(1, Math.floor(allYOpt.length / 4));
@@ -5739,6 +5794,8 @@
             const repState = cloneSimAssetState();
             const snap0 = summarizeSimStateBuckets(repState);
             repBars[0] = { totalVal: snap0.totalVal, assetVals: snap0.assetVals, sales: [], deflator: 1.0 };
+            let repPrevTot = snap0.totalVal;
+            let repCumVested = 0, repCumRealVested = 0, repCumWork = 0, repCumRealWork = 0, repCumDep = 0, repCumRealDep = 0, repCumOutNom = 0, repCumOutReal = 0;
             for (let m = 1; m <= horizon; m++) {
               const sc = sched[m];
               const yrI = Math.floor((m - 1) / 12);
@@ -5748,6 +5805,16 @@
                 repIn.yearlyRates[yrI], sc.deflator, sc.ssnGross
               );
               const snapM = summarizeSimStateBuckets(repState);
+              const vInM = sres.monthlyVestedInflow || 0;
+              const wInM = sres.monthlyWorkContrib || 0;
+              const dInM = sres.schedDepositNom || 0;
+              const totInM = vInM + wInM + dInM;
+              const outM = Math.max(0, repPrevTot + totInM + (sres.vestedGrowthGain || 0) - snapM.totalVal);
+              repPrevTot = snapM.totalVal;
+              repCumVested += vInM; repCumRealVested += vInM / sc.deflator;
+              repCumWork += wInM; repCumRealWork += wInM / sc.deflator;
+              repCumDep += dInM; repCumRealDep += dInM / sc.deflator;
+              repCumOutNom += outM; repCumOutReal += outM / sc.deflator;
               repBars[m] = {
                 totalVal: snapM.totalVal,
                 assetVals: snapM.assetVals,
@@ -5758,8 +5825,18 @@
                 rawMonthlyExpense: sc.rawTarget,
                 ssnNetMo: sres.ssnNetMo || 0,
                 bearShieldActive: Boolean(repIn.yearlyBear[yrI - 1]),
-                monthlyWorkContrib: sres.monthlyWorkContrib || 0,
+                monthlyWorkContrib: wInM,
                 monthlyPaycheckOffset: sres.monthlyPaycheckOffset || 0,
+                cumVestedInflow: repCumVested,
+                cumRealVestedInflow: repCumRealVested,
+                cumWorkContrib: repCumWork,
+                cumRealWorkContrib: repCumRealWork,
+                cumSchedDeposit: repCumDep,
+                cumRealSchedDeposit: repCumRealDep,
+                cumInflowsNom: repCumVested + repCumWork + repCumDep,
+                cumRealInflows: repCumRealVested + repCumRealWork + repCumRealDep,
+                cumOutflowsNom: repCumOutNom,
+                cumRealOutflows: repCumOutReal,
               };
             }
           }
@@ -5810,7 +5887,48 @@
     }
 
     // === DA-C05 (Topic B): 3-Tier Multi-Asset Historical Cohort Cascade ===
-    function buildCohortAssetMonthlyRates(allYears, ydata, centerMode) {
+    function computeCohortYearWeights(allYears, startYearFrom = null, startYearTo = null, horizonMonths = SIM_TOTAL_MONTHS) {
+      if (!allYears || !allYears.length) return {};
+      const firstY = allYears[0], lastY = allYears[allYears.length - 1];
+      const yf = startYearFrom != null ? Math.max(firstY, Math.round(startYearFrom)) : firstY;
+      const yt = startYearTo != null ? Math.min(lastY, Math.round(startYearTo)) : lastY;
+      const hMo = Math.max(12, Math.round(horizonMonths));
+      const weights = {};
+      for (const y of allYears) weights[y] = 0.0;
+      let tot = 0.0;
+      for (let Y = yf; Y <= yt; Y++) {
+        const availYears = lastY - Y + 1;
+        const runMonths = Math.min(hMo, availYears * 12);
+        if (runMonths < 12) continue;
+        const fullYrs = Math.floor(runMonths / 12);
+        const remMo = runMonths % 12;
+        for (let off = 0; off < fullYrs; off++) {
+          const hy = Math.min(lastY, Y + off);
+          if (hy in weights) {
+            weights[hy] += 12.0;
+            tot += 12.0;
+          }
+        }
+        if (remMo > 0) {
+          const hy = Math.min(lastY, Y + fullYrs);
+          if (hy in weights) {
+            weights[hy] += remMo;
+            tot += remMo;
+          }
+        }
+      }
+      if (tot <= 0.0) {
+        const activeYs = allYears.filter(y => y >= yf && y <= lastY);
+        const poolYs = activeYs.length ? activeYs : allYears;
+        const uw = 1.0 / poolYs.length;
+        for (const y of poolYs) weights[y] = uw;
+      } else {
+        for (const y of allYears) weights[y] /= tot;
+      }
+      return weights;
+    }
+
+    function buildCohortAssetMonthlyRates(allYears, ydata, centerMode, startYearFrom = null, startYearTo = null, horizonMonths = SIM_TOTAL_MONTHS, inflationMode = "real_cpi") {
       const nAll = allYears.length;
       const spTotMap = {};
       let sumSpTot = 0.0;
@@ -5828,6 +5946,15 @@
       }
       const sdSpTot = nAll > 1 ? Math.sqrt(varSp / Math.max(1, nAll - 1)) : 0.18;
       const meanLogSpTot = sumLogSp / nAll;
+
+      const yearWeights = computeCohortYearWeights(allYears, startYearFrom, startYearTo, horizonMonths);
+      const useRealCpi = String(inflationMode || "real_cpi").trim().toLowerCase() === "real_cpi";
+      const refInfDec = (typeof simInflationPct === "number" ? simInflationPct : 3.0) / 100.0;
+      const refInfLog = Math.log(Math.max(0.01, 1.0 + refInfDec));
+      const cpiLogMap = {};
+      for (const y of allYears) {
+        cpiLogMap[y] = Math.log(Math.max(0.01, 1.0 + Number(ydata[y].inflation_pct ?? 0.0) / 100.0));
+      }
 
       const byYearOut = {};
       for (const y of allYears) byYearOut[y] = {};
@@ -5864,7 +5991,6 @@
         const isFia = acUp.includes("INDEXED_ANNUITY") || (String(aid).startsWith("ann_") && rc === "fixed_income");
 
         const rawSeries = {};
-        let sumAssetLog = 0.0;
         for (const y of allYears) {
           let rVal;
           if (y in tier1Map) {
@@ -5903,19 +6029,42 @@
             }
           }
           rawSeries[y] = rVal;
-          sumAssetLog += Math.log(Math.max(0.01, 1.0 + rVal));
         }
 
-        const avgLog = sumAssetLog / nAll;
-        for (const y of allYears) {
-          let netAnn;
-          if (centerMode === "anchor") {
-            const innY = Math.log(Math.max(0.01, 1.0 + rawSeries[y])) - avgLog;
-            netAnn = (Math.exp(mLog + innY) - 1.0) - erDec;
+        if (centerMode === "anchor") {
+          if (useRealCpi) {
+            const realLogs = {};
+            let avgRealLog = 0.0;
+            for (const y of allYears) {
+              const rl = Math.log(Math.max(0.01, 1.0 + rawSeries[y])) - cpiLogMap[y];
+              realLogs[y] = rl;
+              avgRealLog += yearWeights[y] * rl;
+            }
+            const mRealLog = mLog - refInfLog;
+            for (const y of allYears) {
+              const innRealY = realLogs[y] - avgRealLog;
+              const netAnn = (Math.exp(mRealLog + cpiLogMap[y] + innRealY) - 1.0) - erDec;
+              byYearOut[y][aid] = Math.pow(1.0 + Math.max(-0.9999, netAnn), 1.0 / 12.0) - 1.0;
+            }
           } else {
-            netAnn = rawSeries[y] - erDec;
+            const nomLogs = {};
+            let avgNomLog = 0.0;
+            for (const y of allYears) {
+              const nl = Math.log(Math.max(0.01, 1.0 + rawSeries[y]));
+              nomLogs[y] = nl;
+              avgNomLog += yearWeights[y] * nl;
+            }
+            for (const y of allYears) {
+              const innY = nomLogs[y] - avgNomLog;
+              const netAnn = (Math.exp(mLog + innY) - 1.0) - erDec;
+              byYearOut[y][aid] = Math.pow(1.0 + Math.max(-0.9999, netAnn), 1.0 / 12.0) - 1.0;
+            }
           }
-          byYearOut[y][aid] = Math.pow(1.0 + Math.max(-0.9999, netAnn), 1.0 / 12.0) - 1.0;
+        } else {
+          for (const y of allYears) {
+            const netAnn = rawSeries[y] - erDec;
+            byYearOut[y][aid] = Math.pow(1.0 + Math.max(-0.9999, netAnn), 1.0 / 12.0) - 1.0;
+          }
         }
       }
 
@@ -5944,9 +6093,13 @@
       const startMonth0 = (parseInt(TODAY_ISO.slice(5, 7), 10) || 11) - 1;
       const startDay = parseInt(TODAY_ISO.slice(8, 10), 10) || 10;
 
+      const defFrom = (cohortStartFrom != null && cohortStartFrom >= 0) ? cohortStartFrom : firstY;
+      const yFrom = Math.max(firstY, Math.round(opts.startYearFrom != null ? opts.startYearFrom : defFrom));
+      const yTo = Math.min(lastY, Math.round(opts.startYearTo != null ? opts.startYearTo : lastY));
+
       const ssRetPct = r => Number(r.single_stock_ret_pct ?? r.goog_ret_pct ?? 0);
       const adjustYear = centerMode === "anchor" ? buildYearRateAdjuster() : rates => rates;
-      const byYearAssetRates = buildCohortAssetMonthlyRates(allYears, ydata, centerMode);
+      const byYearAssetRates = buildCohortAssetMonthlyRates(allYears, ydata, centerMode, yFrom, yTo, horizon, inflationMode);
 
       const skel = [];
       const cpSet = new Set();
@@ -5968,10 +6121,6 @@
       }
       cpSet.add(horizon);
       const checkpoints = Array.from(cpSet).sort((a, b) => a - b);
-
-      const defFrom = (cohortStartFrom != null && cohortStartFrom >= 0) ? cohortStartFrom : firstY;
-      const yFrom = Math.max(firstY, Math.round(opts.startYearFrom != null ? opts.startYearFrom : defFrom));
-      const yTo = Math.min(lastY, Math.round(opts.startYearTo != null ? opts.startYearTo : lastY));
 
       const validYears = [];
       for (let Y = yFrom; Y <= yTo; Y++) {
@@ -6180,6 +6329,8 @@
             const repState = cloneSimAssetState();
             const snap0 = summarizeSimStateBuckets(repState);
             repBars[0] = { totalVal: snap0.totalVal, assetVals: snap0.assetVals, sales: [], deflator: 1.0 };
+            let repPrevTot = snap0.totalVal;
+            let repCumVested = 0, repCumRealVested = 0, repCumWork = 0, repCumRealWork = 0, repCumDep = 0, repCumRealDep = 0, repCumOutNom = 0, repCumOutReal = 0;
             let repDfl = 1.0, repRates = {}, repInf = 0.0, repBear = false, repTbill = 3.5;
             const repRun = Math.min(horizon, (lastY - repY + 1) * 12);
             for (let m = 1; m <= repRun; m++) {
@@ -6198,6 +6349,16 @@
               const ssnGrossC = inflationMode === "real_cpi" ? (sc.ssnGrossRealBase * repDfl) : sc.ssnGrossFlat;
               const sres = stepSimMonth(repState, sc.iso, sc.fullLbl, 0.0, 0.0, rawTarget, false, repBear ? bearOrder : null, repRates, repDfl, ssnGrossC, repTbill);
               const snapM = summarizeSimStateBuckets(repState);
+              const vInM = sres.monthlyVestedInflow || 0;
+              const wInM = sres.monthlyWorkContrib || 0;
+              const dInM = sres.schedDepositNom || 0;
+              const totInM = vInM + wInM + dInM;
+              const outM = Math.max(0, repPrevTot + totInM + (sres.vestedGrowthGain || 0) - snapM.totalVal);
+              repPrevTot = snapM.totalVal;
+              repCumVested += vInM; repCumRealVested += vInM / repDfl;
+              repCumWork += wInM; repCumRealWork += wInM / repDfl;
+              repCumDep += dInM; repCumRealDep += dInM / repDfl;
+              repCumOutNom += outM; repCumOutReal += outM / repDfl;
               repBars[m] = {
                 totalVal: snapM.totalVal,
                 assetVals: snapM.assetVals,
@@ -6208,8 +6369,18 @@
                 rawMonthlyExpense: rawTarget,
                 ssnNetMo: sres.ssnNetMo || 0,
                 bearShieldActive: Boolean(repBear),
-                monthlyWorkContrib: sres.monthlyWorkContrib || 0,
+                monthlyWorkContrib: wInM,
                 monthlyPaycheckOffset: sres.monthlyPaycheckOffset || 0,
+                cumVestedInflow: repCumVested,
+                cumRealVestedInflow: repCumRealVested,
+                cumWorkContrib: repCumWork,
+                cumRealWorkContrib: repCumRealWork,
+                cumSchedDeposit: repCumDep,
+                cumRealSchedDeposit: repCumRealDep,
+                cumInflowsNom: repCumVested + repCumWork + repCumDep,
+                cumRealInflows: repCumRealVested + repCumRealWork + repCumRealDep,
+                cumOutflowsNom: repCumOutNom,
+                cumRealOutflows: repCumOutReal,
               };
             }
           }
@@ -7294,7 +7465,13 @@
         refBtn.classList.toggle("active", Math.abs(simOptimismMultiplier - 1.0) < 0.001);
       }
       const sub = document.getElementById("sim-optimism-subtext");
-      if (sub) sub.textContent = `Projects variable-rate holdings at ${simOptimismMultiplier.toFixed(2)}× their individual growth settings. Fixed rates use their stated return.`;
+      if (sub) {
+        if (simOptimismMultiplier > 0 && simOptimismMultiplier < 0.999) {
+          sub.textContent = `Scales Year-1 variable-rate forecasts by ${simOptimismMultiplier.toFixed(2)}× while flooring half-life decay at long-run equilibrium (no double haircut). Fixed rates use their stated return.`;
+        } else {
+          sub.textContent = `Projects variable-rate holdings at ${simOptimismMultiplier.toFixed(2)}× their individual growth settings. Fixed rates use their stated return.`;
+        }
+      }
       updateSimOverridesSummary();
     }
     window.updateSimOptimismDOM = updateSimOptimismDOM;
@@ -9259,6 +9436,55 @@
         ? (isReal ? "P50, Today&#39;s $" : "P50, Nominal $")
         : (isReal ? "Today&#39;s $" : "Nominal $");
 
+      // Cumulative Attribution Since Start (separating non-growth inflows from investment return & spending)
+      let cumAttributionHtml = "";
+      if (idx > 0 && SIM_BARS[0]) {
+        const startVestedDisp = SIM_BARS[0].totalVal || 0;
+        const attrSrc = repBar || b;
+        const cumVestedDisp = isReal ? (attrSrc.cumRealVestedInflow || 0) : (attrSrc.cumVestedInflow || 0);
+        const cumWorkDisp = isReal ? (attrSrc.cumRealWorkContrib || 0) : (attrSrc.cumWorkContrib || 0);
+        const cumDepDisp = isReal ? (attrSrc.cumRealSchedDeposit || 0) : (attrSrc.cumSchedDeposit || 0);
+        const cumInflowsDisp = cumVestedDisp + cumWorkDisp + cumDepDisp;
+        const cumOutflowsDisp = isReal ? (attrSrc.cumRealOutflows || 0) : (attrSrc.cumOutflowsNom || 0);
+        const cumNetRetDisp = dispHeadline - (startVestedDisp + cumInflowsDisp - cumOutflowsDisp);
+        const totDeltaDisp = dispHeadline - startVestedDisp;
+        const totDeltaCol = totDeltaDisp >= -0.5 ? "#34d399" : "#fb7185";
+        const retCol = cumNetRetDisp >= 0.5 ? "#34d399" : (cumNetRetDisp < -0.5 ? "#fb7185" : "#94a3b8");
+        const retLbl = isReal ? "Net Real Return (vs CPI)" : "Net Market Growth";
+
+        let inflowLbl = "+ External Inflows";
+        if (cumVestedDisp > 0.5 && cumWorkDisp > 0.5) {
+          inflowLbl = cumDepDisp > 0.5 ? "+ Vests, 401(k) &amp; Deposits" : "+ RSU Vests &amp; Work 401(k)";
+        } else if (cumVestedDisp > 0.5) {
+          inflowLbl = cumDepDisp > 0.5 ? "+ Newly Vested Grants &amp; Deposits" : "+ Newly Vested Grants";
+        } else if (cumWorkDisp > 0.5) {
+          inflowLbl = cumDepDisp > 0.5 ? "+ Work 401(k) &amp; Deposits" : "+ Work Plan Contributions";
+        } else if (cumDepDisp > 0.5) {
+          inflowLbl = "+ Scheduled Deposits";
+        }
+
+        cumAttributionHtml = `
+          <div style="border-top:1px dashed rgba(51,65,85,0.75);padding-top:4px;margin-bottom:4px;" class="mono">
+            <div style="display:flex;justify-content:space-between;gap:10px;font-size:10px;text-transform:uppercase;letter-spacing:0.04em;margin-bottom:2px;">
+              <span class="muted">Change Since Today${repBar ? " (Median Path)" : ""}</span>
+              <strong style="color:${totDeltaCol};">${fmtSignedUSD0(totDeltaDisp)}</strong>
+            </div>
+            ${cumInflowsDisp > 0.5 ? `
+            <div style="display:flex;justify-content:space-between;gap:10px;font-size:10.8px;margin:1.2px 0;">
+              <span class="muted">${inflowLbl}</span>
+              <strong style="color:#38bdf8;">+${fmtUSD0(cumInflowsDisp)}</strong>
+            </div>` : ""}
+            <div style="display:flex;justify-content:space-between;gap:10px;font-size:10.8px;margin:1.2px 0;">
+              <span class="muted">&minus; Withdrawals &amp; Taxes</span>
+              <strong style="color:${cumOutflowsDisp > 0.5 ? '#fda4af' : '#94a3b8'};">${cumOutflowsDisp > 0.5 ? `-${fmtUSD0(cumOutflowsDisp)}` : "$0"}</strong>
+            </div>
+            <div style="display:flex;justify-content:space-between;gap:10px;font-size:10.8px;margin:1.2px 0;">
+              <span class="muted">${retLbl}</span>
+              <strong style="color:${retCol};">${Math.abs(cumNetRetDisp) <= 0.5 ? "$0" : fmtSignedUSD0(cumNetRetDisp)}</strong>
+            </div>
+          </div>`;
+      }
+
       tip.innerHTML = `
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
           <strong class="mono" style="font-size:12.5px;">${escHtml(b.fullLbl)}</strong>
@@ -9283,6 +9509,8 @@
           </div>
           ${pctBandHtml}
         </div>
+
+        ${cumAttributionHtml}
 
         <div style="border-top:1px dashed rgba(51,65,85,0.75);padding-top:4px;margin-bottom:4px;" class="mono">
           <div style="display:flex;justify-content:space-between;gap:10px;font-size:11px;margin:1.5px 0;">

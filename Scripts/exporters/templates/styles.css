@@ -2216,6 +2216,15 @@
       color: #ede9fe;
       white-space: nowrap;
     }
+    .mdl-in-fade-hint {
+      font-size: 9.8px;
+      line-height: 1.15;
+      color: #a78bfa;
+      opacity: 0.85;
+      margin-top: 2px;
+      white-space: nowrap;
+      cursor: help;
+    }
     thead th.mdl-in-th {
       background: rgba(139, 92, 246, 0.15);
       color: #ddd6fe;

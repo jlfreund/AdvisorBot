@@ -2,7 +2,7 @@
 
 <!-- GENERATED FILE. Run `make fixtures` (or `python3 -m tests.catalog`) to refresh. -->
 
-**333 tests** across 9 tiers. 82 are tagged as security regressions, 0 are expected failures recording an open finding, and 103 are ported from the pre-fixture suite.
+**338 tests** across 9 tiers. 82 are tagged as security regressions, 0 are expected failures recording an open finding, and 103 are ported from the pre-fixture suite.
 
 Tagged findings: `DA2-01`, `DA2-04`, `DA2-13`, `DA3-01`, `DA3-03`, `DA3-04`, `DA3-05`, `DA3-06`, `DA4-03`, `DA4-07`, `DA4-08b`, `DA4-09`, `DA4-10`, `DA4-11`, `DA4-13`, `DP-01`, `DP-02`, `DP-03`, `DP-04`, `I4`, `LL-01`, `LL-03`, `LL-06`, `LL-08`, `LL-09`, `LL-13`, `LL-14`, `LL-22`, `LL-23`, `S1`, `SA-02`, `SA-03`, `SA-04`, `SA-05`, `SA-06`, `SA-09`, `SA-11`, `SA-13`, `SA-15`, `SA-18`, `SA-20`, `SA2-01`, `SA2-02`, `SA2-03`, `SA2-04`, `SA2-06`, `SA2-07`, `SA2-08`, `SA2-10`, `SA2-11`, `SA2-12`, `SA2-13`, `SA2-14`, `SA2-15`, `SA2-16`, `SA2-17`, `SA2-21`, `SA2-22`, `SA3-01`, `SA3-02`, `SA3-05`, `SA3-06`, `SA3-08`, `SA4-01`, `SA4-03`, `SA4-04`, `SA4-05`, `SA5-01`, `SA5-02`, `SA5-03`, `SA5-04`, `SA5-05`, `SA5-06`, `SA5-07`, `SA5-08`, `SA5-09`, `SA5-10`.
 
@@ -11,7 +11,7 @@ Tagged findings: `DA2-01`, `DA2-04`, `DA2-13`, `DA3-01`, `DA3-03`, `DA3-04`, `DA
 | `unit` | 18 |
 | `parsers` | 28 |
 | `pipeline` | 55 |
-| `engine` | 46 |
+| `engine` | 51 |
 | `parity` | 10 |
 | `render` | 18 |
 | `server` | 99 |
@@ -206,6 +206,16 @@ Tagged findings: `DA2-01`, `DA2-04`, `DA2-13`, `DA3-01`, `DA3-03`, `DA3-04`, `DA
 | `StockGrantsTests::test_inter_statement_gap_tranches_preserved_between_last_release_and_today` | — | _legacy_ | Scheduled tranches in `(last_hist_vest_iso, today_iso]` appear on the vesting chart and avoid double-counting. |
 
 ## `engine`
+
+### `engine/test_forecast_cohort_traps.py`
+
+| Case | Portfolio | Covers | Summary |
+| --- | --- | --- | --- |
+| `ForecastAndCohortTrapTests::test_conservative_manual_overrides_default_to_flat_while_optimistic_and_ingested_decay` | — | — | Conservative explicit overrides (<= equilibrium) hold flat unless half-life is explicitly <31. |
+| `ForecastAndCohortTrapTests::test_optimism_multiplier_avoids_double_haircut_on_decayed_equilibrium` | — | — | 0 < simOptimismMultiplier < 1 scales Year-1 down without double-cutting already-decayed Year-40 equilibrium. |
+| `ForecastAndCohortTrapTests::test_historical_anchor_window_matched_overlap_weighted_real_return_demeaning` | — | — | Historical Anchor demeans real log returns using active cohort-overlap weights and excludes pre-window years. |
+| `ForecastAndCohortTrapTests::test_cashflow_vs_growth_attribution_identity` | — | — | Cumulative vested RSU + work 401k + deposits - outflows + vested growth equals totalVal at every month. |
+| `ForecastAndCohortTrapTests::test_python_js_parity_for_all_fixes` | — | — | Python and Browser JS match 1:1 across conservative overrides, 0.55x multiplier floor, and post-1947 cohorts. |
 
 ### `engine/test_holdings_scale_slider.py`
 
