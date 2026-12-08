@@ -1335,9 +1335,13 @@ GEMINI_TOOL_DECLARATIONS = [
                         "simCustomShockPct, simCustomDownMonths, simCustomBroadBounceMonths, simCustomStockBounceMonths, "
                         "simHoldingsMultiplier (starting vested holdings scale [0.0..5.0], default 1.0), "
                         "simOptimismMultiplier (growth multiplier, default 1.0), "
-                        "holdingForecasts ({forecast_key: {growth_pct, risk_class, vol_pct, fee_pct}}), "
+                        "holdingForecasts ({forecast_key: {growth_pct, risk_class, vol_pct, fee_pct}} — partial entries are fine, "
+                        "an omitted growth_pct keeps the holding's ingested baseline), "
                         "holdingHalfLives ({forecast_key: years}), holdingFeePct ({forecast_key: fee_pct}), "
-                        "mcReturnModel ('normal'|'historical'), mcSimulations, mcSuccessThresholdUsd, mcSingleStockVolPct, mcBroadEquityVolPct, mcSingleStockCorr, "
+                        "mcReturnModel ('normal'|'historical' — falls back to 'normal' without >=1yr of paired weekly price history), "
+                        "mcSimulations (engine-side path count [1..2000], default 500; the browser UI always renders 500 paths, "
+                        "so a non-500 value changes THIS result only and is not reproducible on screen), "
+                        "mcSuccessThresholdUsd, mcSingleStockVolPct, mcBroadEquityVolPct, mcSingleStockCorr, "
                         "cohortCenterMode ('anchor'|'raw'), cohortStartFrom (year int, -1 for earliest), cohortInflationMode ('real_cpi'|'flat'), "
                         "simAnnualBurn, simInflationPct, "
                         "simIncludeUnvested (bool), simIncludeSSN (bool), ssnColaPct, <claim_setting_key> (from ssn_model.investors, 62..70), "
@@ -1348,7 +1352,11 @@ GEMINI_TOOL_DECLARATIONS = [
                         "simBearShield (bool), simOrderPreset ('tax_optimal'|'auto_optimal'|'heir_legacy'|'concentrated_first'|'custom'), "
                         "simAssetOrder ([bucket_or_asset_id, ...]), "
                         "simScheduledActions ([{type:'withdrawal'|'deposit'|'transfer', cadence:'one_time'|'monthly'|'quarterly'|'annual'|'on_vest', amount_mode:'usd'|'pct_of_source', amount, ym:'YYYY-MM', from_asset_id, to_asset_id, dollar_mode:'today'|'nominal'}]), "
-                        "simHypotheticalAssets ([{id, label, risk_class, growth_pct, expense_ratio_pct}])."
+                        "simHypotheticalAssets ([{id, label, risk_class, growth_pct, expense_ratio_pct}]). "
+                        "Every scalar is clamped to its slider domain and quantized to its slider step "
+                        "(e.g. simInflationPct and ssnColaPct to 0.0-6.0 in 0.1 steps, simOptimismMultiplier to -2.0-2.0, "
+                        "simHoldingsMultiplier to 0.0-5.0) so the returned projection always matches what the UI would show; "
+                        "the applied values are echoed back in the response's `settings`."
                     ),
                 },
                 "rollovers": {

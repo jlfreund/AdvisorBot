@@ -4452,6 +4452,7 @@ def _step_sim_month(
     tot_net_proceeds = 0.0
     tot_tax_paid = 0.0
     tot_loss_harvested = 0.0
+    tot_surrender_fee = 0.0
 
     extra_auto_withdraw_net = 0.0
     lump_auto_withdraw_net = 0.0
@@ -4850,6 +4851,7 @@ def _step_sim_month(
                 tot_gross_sold += liq_f["grossSold"]
                 tot_net_proceeds += liq_f["netProceeds"]
                 tot_tax_paid += liq_f["taxPaid"]
+                tot_surrender_fee += liq_f.get("surrenderFeePaid", 0.0)
                 tot_loss_sheltered += liq_f["lossSheltered"]
                 tot_tax_saved += liq_f["taxSaved"]
 
@@ -4878,6 +4880,7 @@ def _step_sim_month(
                 tot_gross_sold += liq_s["grossSold"]
                 tot_net_proceeds += liq_s["netProceeds"]
                 tot_tax_paid += liq_s["taxPaid"]
+                tot_surrender_fee += liq_s.get("surrenderFeePaid", 0.0)
                 tot_loss_sheltered += liq_s["lossSheltered"]
                 tot_tax_saved += liq_s["taxSaved"]
 
@@ -4989,6 +4992,10 @@ def _step_sim_month(
         "targetMonthlyBurn": total_target_burn,
         "unmetNetBurn": max(0.0, total_target_burn - tot_net_proceeds) + unmet_irs_tax,
         "monthlyTax": tot_tax_paid + rmd_tax + monthly_yield_tax,
+        # Carrier surrender charges forfeited on an emergency annuity surrender. They leave the
+        # portfolio but are NOT a tax, so they are reported separately from `monthlyTax` instead of
+        # disappearing into the generic outflow residual.
+        "monthlySurrenderFee": tot_surrender_fee,
         "monthlyGrossSold": tot_gross_sold + rmd_gross,
         "monthlyRmdGross": rmd_gross,
         "monthlyRmdTax": rmd_tax,
@@ -5922,14 +5929,17 @@ def _compute_bear_shield_order(
             if isinstance(settings, dict) and a
             else (a.get("default_risk_class") or "")
         )
-        if tm == "CASH":
-            return 0
-        if tm == "MUNI":
-            return 1
+        # Wrapper tiers are resolved BEFORE `tax_model`: a pre-tax or Roth sleeve that happens to be
+        # modelled as CASH / MUNI (e.g. an IRA money-market or an IRA muni ladder) must stay in its
+        # wrapper tier, never jump ahead of 0%-tax taxable cash into Tier 0/1.
         if tw == "ROTH_IRA" or tm == "TAX_FREE":
             return 5
         if tw in _PRETAX_BEAR_WRAPPERS or tm == "ORDINARY_FULL":
             return 4
+        if tm == "CASH":
+            return 0
+        if tm == "MUNI":
+            return 1
         is_defensive = (
             a.get("rate_model") == "fixed"
             or rc in ("cash_fixed", "fixed_income")
@@ -6760,8 +6770,22 @@ def build_effective_settings(
 
     raw_cim_m = str(merged.get("cohortInflationMode") or "real_cpi").strip().lower()
     merged["cohortInflationMode"] = "flat" if raw_cim_m in ("flat", "nominal") else "real_cpi"
-    if merged.get("cohortStartFrom") is None:
+    # Re-apply slider-domain clamping AFTER explicit overrides land, so an out-of-range MCP /
+    # LLM override (e.g. `simOptimismMultiplier=3.5`, `simInflationPct=9.0`) is normalized to the
+    # same value the browser would use rather than projecting an unreachable scenario.
+    from settings import clamp_scalar_settings, normalize_tax_bracket_floor
+
+    clamp_scalar_settings(merged)
+    merged["simMinTaxBracketFloor"] = normalize_tax_bracket_floor(merged.get("simMinTaxBracketFloor"))
+    raw_csf_m = merged.get("cohortStartFrom")
+    if raw_csf_m is None or isinstance(raw_csf_m, bool):
         merged["cohortStartFrom"] = -1
+    else:
+        try:
+            csf_m = int(round(float(raw_csf_m)))
+            merged["cohortStartFrom"] = csf_m if csf_m >= 0 else -1
+        except (TypeError, ValueError):
+            merged["cohortStartFrom"] = -1
 
     merged["simHypotheticalAssets"] = [
         {
@@ -6800,11 +6824,16 @@ def build_effective_settings(
         merged["simIncludeScheduledActions"] = True
 
     raw_eff_preset = str(merged.get("simOrderPreset") or "tax_optimal").strip().lower()
-    has_explicit_order = bool([x for x in (merged.get("simAssetOrder") or []) if x])
-    if preset_Needs_recompute or (
-        not has_explicit_order
-        and raw_eff_preset in ("heir_legacy", "goog_first", "non_goog_first", "concentrated_first", "primary_first", "single_stock_first", "auto_optimal")
-    ):
+    # PARITY INVARIANT (lockstep with `applySettingsSnapshot` in `app_workspace.js`):
+    # An order counts as "explicit" only when it names at least one NON-hypothetical bucket, because
+    # `canonicalize_model_settings` auto-appends hypothetical ids to every order. Otherwise EVERY
+    # preset (`tax_optimal` included) must be recomputed from the ingested buckets — never left as a
+    # bare hypothetical list with the real buckets appended behind it.
+    hyp_ids_order = {str(h.get("id") or "") for h in (merged.get("simHypotheticalAssets") or []) if isinstance(h, dict)}
+    has_explicit_order = any(
+        str(x) and str(x) not in hyp_ids_order for x in (merged.get("simAssetOrder") or [])
+    )
+    if preset_Needs_recompute or not has_explicit_order:
         mat_for_preset = materialize_sim_assets(base_sim_assets, merged, payload)
         preset_key = raw_eff_preset
         if preset_key in ("concentrated_first", "primary_first", "single_stock_first"):
@@ -6966,6 +6995,8 @@ def run_simulation(
     cum_vested_growth_nom = 0.0
     cum_outflows_nom = 0.0
     cum_real_outflows = 0.0
+    cum_surrender_fee = 0.0
+    cum_real_surrender_fee = 0.0
     prev_total_val = 0.0
 
     for m in range(0, SIM_TOTAL_MONTHS + 1):
@@ -7040,6 +7071,8 @@ def run_simulation(
             cum_sched_deposit += step_res["schedDepositNom"]
             cum_real_sched_deposit += step_res["schedDepositNom"] / deflator
             cum_vested_growth_nom += step_res["vestedGrowthGain"]
+            cum_surrender_fee += step_res["monthlySurrenderFee"]
+            cum_real_surrender_fee += step_res["monthlySurrenderFee"] / deflator
 
         sums = _summarize_state_buckets(sim_assets, state_map, inc_unv)
         if m == 0:
@@ -7090,6 +7123,9 @@ def run_simulation(
                 "cumOutflowsNom": cum_outflows_nom,
                 "cumRealOutflows": cum_real_outflows,
                 "cumVestedGrowthNom": cum_vested_growth_nom,
+                "monthlySurrenderFee": step_res["monthlySurrenderFee"] if m > 0 else 0.0,
+                "cumSurrenderFee": cum_surrender_fee,
+                "cumRealSurrenderFee": cum_real_surrender_fee,
                 "schedWithdrawNom": step_res["schedWithdrawNom"] if m > 0 else 0.0,
                 "schedWithdrawReal": step_res["schedWithdrawReal"] if m > 0 else 0.0,
                 "schedDepositNom": step_res["schedDepositNom"] if m > 0 else 0.0,
@@ -7218,6 +7254,16 @@ def run_simulation(
     return {
         "settings": eff,
         "drawdown_start_month": dd_start_m,
+        # The Market Correction is timed to the first drawdown month (worst-case sequence-of-returns
+        # risk). When a work plan covers the whole burn past the 480-month horizon the crash falls
+        # outside the projection and the `stress` lens is indistinguishable from `single_path`, so
+        # say so explicitly rather than returning a silently identical result.
+        "stress_summary": {
+            "scenario": str(stress_prof["scenario"]) if stress_prof else "none",
+            "active": bool(stress_prof),
+            "start_month": dd_start_m if stress_prof else None,
+            "in_horizon": bool(stress_prof) and dd_start_m <= SIM_TOTAL_MONTHS,
+        },
         "work_plan_summary": {
             "has_active_workers": bool((tax_cfg.get("work_plan") or {}).get("workers")),
             "drawdown_start_month": dd_start_m,
@@ -7758,6 +7804,8 @@ def run_monte_carlo(
     ms_nom_vals: list[float] = []
     ms_tax_real_vals: list[float] = []
     ms_eff_tax_vals: list[float] = []
+    ms_tax_nom_vals: list[float] = []
+    ms_eff_tax_nom_vals: list[float] = []
     ending_real: list[float] = []
     ending_nom: list[float] = []
     deplete_months: list[int] = []
@@ -7824,6 +7872,8 @@ def run_monte_carlo(
         last_total = 0.0
         path_ms_gross_real = 0.0
         path_ms_tax_real = 0.0
+        path_ms_gross_nom = 0.0
+        path_ms_tax_nom = 0.0
 
         for m in range(0, path_limit + 1):
             sc = sched[m]
@@ -7856,6 +7906,8 @@ def run_monte_carlo(
                 if m <= p_milestone_month:
                     path_ms_gross_real += step_res["monthlyGrossSold"] / sc["deflator"]
                     path_ms_tax_real += step_res["monthlyTax"] / sc["deflator"]
+                    path_ms_gross_nom += step_res["monthlyGrossSold"]
+                    path_ms_tax_nom += step_res["monthlyTax"]
 
             need_cp = (not stop_at_milestone) and cp_i < len(checkpoints) and m == checkpoints[cp_i]
             need_ms = m == p_milestone_month
@@ -7876,6 +7928,8 @@ def run_monte_carlo(
         deplete_months.append(first_deplete)
         ms_tax_real_vals.append(path_ms_tax_real)
         ms_eff_tax_vals.append((path_ms_tax_real / path_ms_gross_real * 100.0) if path_ms_gross_real > 0 else 0.0)
+        ms_tax_nom_vals.append(path_ms_tax_nom)
+        ms_eff_tax_nom_vals.append((path_ms_tax_nom / path_ms_gross_nom * 100.0) if path_ms_gross_nom > 0 else 0.0)
 
     qs = (0.10, 0.25, 0.50, 0.75, 0.90)
     key = {0.10: "p10", 0.25: "p25", 0.50: "p50", 0.75: "p75", 0.90: "p90"}
@@ -7908,6 +7962,10 @@ def run_monte_carlo(
     ms_eff_sorted = sorted(ms_eff_tax_vals)
     p50_eff_tax = round(_mc_percentile(ms_eff_sorted, 0.50), 1) if ms_eff_sorted else 0.0
     p50_tax_real = round(_mc_percentile(ms_tax_sorted, 0.50), 2) if ms_tax_sorted else 0.0
+    ms_tax_nom_sorted = sorted(ms_tax_nom_vals)
+    ms_eff_nom_sorted = sorted(ms_eff_tax_nom_vals)
+    p50_eff_tax_nom = round(_mc_percentile(ms_eff_nom_sorted, 0.50), 1) if ms_eff_nom_sorted else 0.0
+    p50_tax_nom = round(_mc_percentile(ms_tax_nom_sorted, 0.50), 2) if ms_tax_nom_sorted else 0.0
 
     ending_sorted = sorted(ending_real)
     hi = _mc_percentile(ending_sorted, 0.99)
@@ -7953,6 +8011,11 @@ def run_monte_carlo(
             "net_kept_pct": round(100.0 - p50_eff_tax, 1),
             "eff_tax_pct": p50_eff_tax,
             "cum_tax_real": round(p50_tax_real),
+            # Nominal-dollar companions (lockstep with `createMonteCarloStepper` in
+            # `app_simulator.js`) so the Tax Efficiency card can respect the Nominal/Real toggle.
+            "net_kept_nominal_pct": round(100.0 - p50_eff_tax_nom, 1),
+            "eff_tax_nominal_pct": p50_eff_tax_nom,
+            "cum_tax_nominal": round(p50_tax_nom),
         },
         "band": band,
         "ending_real": {
@@ -8344,6 +8407,8 @@ def run_historical_cohorts(
     ms_nom_vals: list[float] = []
     ms_tax_real_vals: list[float] = []
     ms_eff_tax_vals: list[float] = []
+    ms_tax_nom_vals: list[float] = []
+    ms_eff_tax_nom_vals: list[float] = []
     full_cohorts = 0
     full_success = 0
     j85_cohorts = 0
@@ -8380,6 +8445,8 @@ def run_historical_cohorts(
         cy_tbill = 3.5
         cohort_ms_gross_real = 0.0
         cohort_ms_tax_real = 0.0
+        cohort_ms_gross_nom = 0.0
+        cohort_ms_tax_nom = 0.0
 
         for m in range(0, run_months + 1):
             sc = skel[m]
@@ -8434,6 +8501,8 @@ def run_historical_cohorts(
                 if m <= p_milestone_month:
                     cohort_ms_gross_real += step_res["monthlyGrossSold"] / deflator
                     cohort_ms_tax_real += step_res["monthlyTax"] / deflator
+                    cohort_ms_gross_nom += step_res["monthlyGrossSold"]
+                    cohort_ms_tax_nom += step_res["monthlyTax"]
 
             if m in cp_nom or m == p_milestone_month:
                 total = _summarize_state_buckets(sim_assets, state_map, inc_unv)["totalVal"]
@@ -8447,6 +8516,10 @@ def run_historical_cohorts(
                     ms_tax_real_vals.append(cohort_ms_tax_real)
                     ms_eff_tax_vals.append(
                         (cohort_ms_tax_real / cohort_ms_gross_real * 100.0) if cohort_ms_gross_real > 0 else 0.0
+                    )
+                    ms_tax_nom_vals.append(cohort_ms_tax_nom)
+                    ms_eff_tax_nom_vals.append(
+                        (cohort_ms_tax_nom / cohort_ms_gross_nom * 100.0) if cohort_ms_gross_nom > 0 else 0.0
                     )
 
         reached_h = run_months >= horizon
@@ -8498,6 +8571,10 @@ def run_historical_cohorts(
     ms_eff_sorted = sorted(ms_eff_tax_vals)
     p50_eff_tax = round(_mc_percentile(ms_eff_sorted, 0.50), 1) if ms_eff_sorted else 0.0
     p50_tax_real = round(_mc_percentile(ms_tax_sorted, 0.50), 2) if ms_tax_sorted else 0.0
+    ms_tax_nom_sorted = sorted(ms_tax_nom_vals)
+    ms_eff_nom_sorted = sorted(ms_eff_tax_nom_vals)
+    p50_eff_tax_nom = round(_mc_percentile(ms_eff_nom_sorted, 0.50), 1) if ms_eff_nom_sorted else 0.0
+    p50_tax_nom = round(_mc_percentile(ms_tax_nom_sorted, 0.50), 2) if ms_tax_nom_sorted else 0.0
 
     coh_dep_vals = sorted(
         float(
@@ -8536,6 +8613,12 @@ def run_historical_cohorts(
             "net_kept_pct": round(100.0 - p50_eff_tax, 1),
             "eff_tax_pct": p50_eff_tax,
             "cum_tax_real": round(p50_tax_real),
+            # Nominal-dollar companions (lockstep with `createHistoricalCohortStepper` in
+            # `app_simulator.js`) so the Tax Efficiency card can respect the Nominal/Real toggle
+            # from either engine.
+            "net_kept_nominal_pct": round(100.0 - p50_eff_tax_nom, 1),
+            "eff_tax_nominal_pct": p50_eff_tax_nom,
+            "cum_tax_nominal": round(p50_tax_nom),
         },
         "best_cohort": {"startYear": best["startYear"], "endReal": best["endReal"]} if best else None,
         "worst_cohort": {"startYear": worst["startYear"], "endReal": worst["endReal"], "depletedMonth": worst["depletedMonth"]} if worst else None,
@@ -9063,6 +9146,16 @@ def solve_simulation(
     f_min, f_max = (min(val_lo, val_hi), max(val_lo, val_hi))
     converged = True
     note = ""
+    # A metric that can only ever report two values cannot be bisected onto an intermediate
+    # target: `single_path` / `stress` solvency is binary (the one path either funds the
+    # milestone or it does not), so an 80% or 90% request has no solution at any input. Detect
+    # it here and report the break-even threshold below instead of a false `converged` solve.
+    is_binary_metric = (
+        is_solvency_metric
+        and active_lens_base in ("single_path", "stress")
+        and {round(val_lo, 6), round(val_hi, 6)} <= {0.0, 100.0}
+        and min(abs(target_value), abs(target_value - 100.0)) > 0.05
+    )
     move_tol = 0.05 if is_solvency_metric else max(1.0, 0.0005 * max(abs(f_min), abs(f_max)))
     bound_tol = 0.05 if is_solvency_metric else 1.0
     if abs(val_hi - val_lo) < move_tol:
@@ -9158,10 +9251,66 @@ def solve_simulation(
         lo = hi = solved_closest
         solved_exact = solved_closest
 
+    binary_break_even_up: bool | None = None
+    if converged and is_binary_metric:
+        # Snap to the funded side of the knife-edge so `solved_value_*` is the break-even
+        # threshold (the cheapest input that funds the milestone), and say so.
+        funded_bound: float | None = None
+        for cand_bound in (hi, lo):
+            cand_val, _ = eval_metric(cand_bound, fast=True, mc_paths_override=coarse_mc_paths)
+            if cand_val >= 99.95:
+                funded_bound = cand_bound
+                break
+        converged = False
+        if funded_bound is None:
+            note = (
+                f"{target_metric} is all-or-nothing on the {active_lens_base} lens (a single projected path either "
+                f"funds the milestone or it does not), and no {solve_for} in [{orig_lo:g}, {orig_hi:g}] funds it at all. "
+                f"Use the range or historical lens for a percentage solvency target."
+            )
+        else:
+            solved_exact = funded_bound
+            binary_break_even_up = val_hi > val_lo
+            note = (
+                f"{target_metric} is all-or-nothing on the {active_lens_base} lens (a single projected path either "
+                f"funds the milestone or it does not), so {target_value:.1f}% is not attainable at any {solve_for}. "
+                f"Reporting the break-even instead: {solve_for}={funded_bound:g} is the threshold at which the plan "
+                f"first funds the milestone (100%). Use the range or historical lens for a percentage solvency target."
+            )
+
     achieved_val, final_sim = eval_metric(solved_exact, fast=False)
     assert final_sim is not None
+    if converged and abs(achieved_val - target_value) > val_tol:
+        # The bisection exhausted its interval or iteration budget without landing on the
+        # target (step metric, discontinuity, or a non-monotonic response). Never report
+        # `converged` for a result that misses its own tolerance.
+        converged = False
+        if is_solvency_metric:
+            note = (
+                f"Search stopped at {solve_for}={solved_exact:g} -> {achieved_val:.1f}% without reaching "
+                f"{target_value:.1f}% (nearest attainable within the {solve_for} range "
+                f"[{orig_lo:g}, {orig_hi:g}], which spans {f_min:.1f}%-{f_max:.1f}%). "
+                f"The metric changes in discrete steps, so intermediate targets may have no solution."
+            )
+        else:
+            note = (
+                f"Search stopped at {solve_for}={solved_exact:g} -> ${achieved_val:,.0f} without reaching "
+                f"${target_value:,.0f} (within ${val_tol:,.0f} tolerance). Nearest attainable across the "
+                f"{solve_for} range [{orig_lo:g}, {orig_hi:g}], which spans ${f_min:,.0f}-${f_max:,.0f}."
+            )
     is_dollar_solve = solve_for == "simAnnualBurn" or is_portfolio_solve
     if is_dollar_solve:
+        grid, grid_dec = 1000.0, 0
+    elif solve_for == "simHoldingsMultiplier":
+        grid, grid_dec = 0.05, 2
+    else:
+        grid, grid_dec = 0.1, 1
+    if binary_break_even_up is not None:
+        # A break-even threshold must round ONTO the funded side of the knife-edge, never across it:
+        # nearest-rounding a 3.90625% break-even down to a 3.9% slider step reports 0% funded.
+        snapped = math.ceil(solved_exact / grid) if binary_break_even_up else math.floor(solved_exact / grid)
+        slider_step_val = int(snapped * grid) if grid_dec == 0 else round(snapped * grid, grid_dec)
+    elif is_dollar_solve:
         slider_step_val = round(solved_exact / 1000.0) * 1000
     elif solve_for == "simHoldingsMultiplier":
         slider_step_val = round(round(solved_exact / 0.05) * 0.05, 2)

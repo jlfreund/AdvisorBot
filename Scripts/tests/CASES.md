@@ -2,7 +2,7 @@
 
 <!-- GENERATED FILE. Run `make fixtures` (or `python3 -m tests.catalog`) to refresh. -->
 
-**349 tests** across 9 tiers. 82 are tagged as security regressions, 0 are expected failures recording an open finding, and 103 are ported from the pre-fixture suite.
+**366 tests** across 9 tiers. 82 are tagged as security regressions, 0 are expected failures recording an open finding, and 103 are ported from the pre-fixture suite.
 
 Tagged findings: `DA2-01`, `DA2-04`, `DA2-13`, `DA3-01`, `DA3-03`, `DA3-04`, `DA3-05`, `DA3-06`, `DA4-03`, `DA4-07`, `DA4-08b`, `DA4-09`, `DA4-10`, `DA4-11`, `DA4-13`, `DP-01`, `DP-02`, `DP-03`, `DP-04`, `I4`, `LL-01`, `LL-03`, `LL-06`, `LL-08`, `LL-09`, `LL-13`, `LL-14`, `LL-22`, `LL-23`, `S1`, `SA-02`, `SA-03`, `SA-04`, `SA-05`, `SA-06`, `SA-09`, `SA-11`, `SA-13`, `SA-15`, `SA-18`, `SA-20`, `SA2-01`, `SA2-02`, `SA2-03`, `SA2-04`, `SA2-06`, `SA2-07`, `SA2-08`, `SA2-10`, `SA2-11`, `SA2-12`, `SA2-13`, `SA2-14`, `SA2-15`, `SA2-16`, `SA2-17`, `SA2-21`, `SA2-22`, `SA3-01`, `SA3-02`, `SA3-05`, `SA3-06`, `SA3-08`, `SA4-01`, `SA4-03`, `SA4-04`, `SA4-05`, `SA5-01`, `SA5-02`, `SA5-03`, `SA5-04`, `SA5-05`, `SA5-06`, `SA5-07`, `SA5-08`, `SA5-09`, `SA5-10`.
 
@@ -11,7 +11,7 @@ Tagged findings: `DA2-01`, `DA2-04`, `DA2-13`, `DA3-01`, `DA3-03`, `DA3-04`, `DA
 | `unit` | 18 |
 | `parsers` | 28 |
 | `pipeline` | 55 |
-| `engine` | 62 |
+| `engine` | 79 |
 | `parity` | 10 |
 | `render` | 18 |
 | `server` | 99 |
@@ -289,6 +289,28 @@ Tagged findings: `DA2-01`, `DA2-04`, `DA2-13`, `DA3-01`, `DA3-03`, `DA3-04`, `DA
 | `test_rmd_uses_prior_close_for_each_owner_and_plan` | — | `DA3-01` | Separate IRAs of same-age spouses and separate employer plans each owe their own January draw. |
 | `test_pia_uses_eligibility_year_and_later_colas` | — | `DA3-04` | Identical $1,000 AIMEs receive the historical eligibility-year bend points and their subsequent COLAs. |
 | `test_competing_withdrawals_report_funded_amounts` | — | — | Two withdrawals requesting $100 each share only $130 after ordinary expenses. |
+
+### `engine/test_settings_boundary_audit.py`
+
+| Case | Portfolio | Covers | Summary |
+| --- | --- | --- | --- |
+| `test_b1_partial_holding_forecast_entry_keeps_ingested_baseline_growth` | — | _scenarios_ | B-1: A fee-only / vol-only / risk-class-only entry must NOT zero the holding's growth. |
+| `test_b1_partial_holding_forecast_entry_matches_js` | — | _scenarios_ | B-1 parity: a fee-only patch across every holding must project identically in Python and JS. |
+| `test_b2_deterministic_solvency_target_reports_break_even_not_false_convergence` | — | _solver_ | B-2: single-path solvency is all-or-nothing, so an 80%/90% target must not report `converged`. |
+| `test_b2_converged_flag_requires_the_final_residual_to_be_within_tolerance` | — | _solver_ | B-2: `converged` is re-validated against the FINAL full evaluation, never just the bracketing. |
+| `test_b3_scalar_settings_are_clamped_to_their_slider_domain` | — | _scenarios_ | B-3: Python clamps/quantizes every scalar exactly as `applySettingsSnapshot` does. |
+| `test_b3_clamping_also_applies_to_explicit_overrides` | — | _scenarios_ | B-3: overrides land AFTER canonicalization, so `build_effective_settings` must re-clamp. |
+| `test_b3_out_of_range_overrides_project_identically_in_both_engines` | — | _scenarios_ | B-3 parity: an out-of-range override must give the browser's answer, not an unreachable one. |
+| `test_b4_bear_shield_keeps_pretax_and_roth_sleeves_in_their_wrapper_tier` | — | _wrappers_ | B-4: an IRA/Roth sleeve modelled as CASH or MUNI must never pre-empt 0%-tax taxable cash. |
+| `test_b5_default_liquidation_order_comes_from_ingested_buckets` | — | _scenarios_ | B-5: with no saved order, every preset resolves against the INGESTED buckets by `default_rank`. |
+| `test_b5_hypothetical_only_order_is_not_treated_as_an_explicit_order` | — | _scenarios_ | B-5: auto-appended hypothetical ids must not pin themselves ahead of the real buckets. |
+| `test_b6_range_and_historical_report_nominal_dollar_tax_companions` | — | _cohorts_ | B-6: both probabilistic lenses expose nominal tax figures so the card can honor the $ toggle. |
+| `test_b6_nominal_tax_companions_match_js` | — | _cohorts_ | B-6 parity: the nominal trio is computed identically in both engines. |
+| `test_b7_annuity_surrender_fees_are_reported_and_close_conservation` | — | _annuities_ | B-7: forfeited carrier charges are reported separately from tax and balance the month exactly. |
+| `test_b7_month_conservation_identity_closes_once_surrender_fees_are_counted` | — | _annuities_ | B-7: delta(spendable) == growth + inflows - burn - tax - surrender fees, to the cent, every month. |
+| `test_b8_stress_summary_flags_a_correction_that_never_lands_in_the_horizon` | — | _simulator_ | B-8: when work income defers drawdown past Year 40 the stress lens equals single_path — say so. |
+| `test_b9_tax_bracket_floor_normalization` | — | _tax_models_ | B-9: bracket keys, bare numbers, percents and decimal rates all normalize; junk falls back to None. |
+| `test_b9_decimal_tax_bracket_floor_projects_identically_in_both_engines` | — | _tax_models_ | B-9 parity: `0.32` must mean the 32% bracket in the browser too, not 'no floor'. |
 
 ### `engine/test_simulation_accuracy_audit.py`
 

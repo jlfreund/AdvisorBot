@@ -142,6 +142,23 @@
     //      retirement income without charging tax on the synthetic outside-income floor itself.
     const { FED_STD_DED_2026, FED_ORD_TOPS_MFJ, FED_ORD_TOPS_SINGLE, FED_LTCG_TOPS_MFJ, FED_LTCG_TOPS_SINGLE, FED_ORD_LOW_RATES, FLOOR_TAXABLE_STARTS_MFJ, FLOOR_TAXABLE_STARTS_SINGLE } = __FEDERAL_TAX_2026__;
 
+    // PARITY INVARIANT (lockstep with `normalize_tax_bracket_floor` in `settings.py`):
+    // Accept the UI/Scenario string form ("32", "32%"), a bare number (32, 32.0), and the
+    // decimal-rate form an LLM may send (0.32); anything else -> null so the portfolio's
+    // `tax_rates.min_tax_bracket_floor` default applies.
+    function normalizeTaxBracketFloor(rawVal) {
+      if (rawVal == null || typeof rawVal === "boolean") return null;
+      const str = String(rawVal).trim().toLowerCase().replace(/%/g, "");
+      if (!str) return null;
+      if (str in FLOOR_TAXABLE_STARTS_MFJ) return str;
+      const num = Number(str);
+      if (!Number.isFinite(num)) return null;
+      const pct = (num > 0 && num < 1) ? num * 100 : num;
+      const key = String(Math.round(pct));
+      return (key in FLOOR_TAXABLE_STARTS_MFJ) ? key : null;
+    }
+    window.normalizeTaxBracketFloor = normalizeTaxBracketFloor;
+
     function rmdStartAgeForBirthYear(birthYear) {
       return Number(birthYear) >= 1960 ? 75 : 73;
     }
@@ -192,8 +209,7 @@
       let rawFloor = (typeof simMinTaxBracketFloor !== "undefined" && simMinTaxBracketFloor != null && String(simMinTaxBracketFloor).trim() !== "")
         ? simMinTaxBracketFloor
         : (tr.min_tax_bracket_floor ?? "none");
-      let floorKey = String(rawFloor).trim().toLowerCase().replace(/%/g, "");
-      if (!(floorKey in FLOOR_TAXABLE_STARTS_MFJ)) floorKey = "none";
+      let floorKey = normalizeTaxBracketFloor(rawFloor) || "none";
 
       const fedLtcgTop = tr.fed_ltcg_top != null ? Number(tr.fed_ltcg_top) : 0.20;
       const niitRate = tr.niit_rate != null ? Number(tr.niit_rate) : 0.038;
@@ -2078,6 +2094,7 @@
       let totNetProceeds = 0;
       let totTaxPaid = 0;
       let totLossHarvested = 0;
+      let totSurrenderFee = 0;
       let extraAutoWithdrawNet = 0;
       let lumpAutoWithdrawNet = 0;
       let schedWithdrawNom = 0;
@@ -2381,6 +2398,7 @@
             totGrossSold += liqF.grossSold;
             totNetProceeds += liqF.netProceeds;
             totTaxPaid += liqF.taxPaid;
+            totSurrenderFee += liqF.surrenderFeePaid || 0;
             totLossSheltered += liqF.lossSheltered;
             totTaxSaved += liqF.taxSaved;
             pushSaleRow(st, liqF);
@@ -2405,6 +2423,7 @@
             totGrossSold += liqS.grossSold;
             totNetProceeds += liqS.netProceeds;
             totTaxPaid += liqS.taxPaid;
+            totSurrenderFee += liqS.surrenderFeePaid || 0;
             totLossSheltered += liqS.lossSheltered;
             totTaxSaved += liqS.taxSaved;
             pushSaleRow(st, liqS);
@@ -2516,6 +2535,10 @@
         targetMonthlyBurn: targetNetBurn + schedWithdrawNom,
         unmetNetBurn: Math.max(0, targetNetBurn + schedWithdrawNom - totNetProceeds) + unmetIrsTax,
         monthlyTax: totTaxPaid + rmdTax + monthlyYieldTax,
+        // Carrier surrender charges forfeited on an emergency annuity surrender. They leave the
+        // portfolio but are NOT a tax, so they are reported separately from `monthlyTax` instead of
+        // disappearing into the generic outflow residual.
+        monthlySurrenderFee: totSurrenderFee,
         ssnTaxMo,
         ssnNetMo,
         monthlyWorkContrib,
@@ -4257,6 +4280,8 @@
       let cumSchedDeposit = 0;
       let cumRealSchedDeposit = 0;
       let cumVestedGrowthNom = 0;
+      let cumSurrenderFee = 0;
+      let cumRealSurrenderFee = 0;
       let cumOutflowsNom = 0;
       let cumRealOutflows = 0;
       let prevTotalVal = 0;
@@ -4306,6 +4331,8 @@
           cumSchedDeposit += stepRes.schedDepositNom || 0;
           cumRealSchedDeposit += (stepRes.schedDepositNom || 0) / deflator;
           cumVestedGrowthNom += stepRes.vestedGrowthGain || 0;
+          cumSurrenderFee += stepRes.monthlySurrenderFee || 0;
+          cumRealSurrenderFee += (stepRes.monthlySurrenderFee || 0) / deflator;
         }
 
         const sums = summarizeSimStateBuckets(stateMap);
@@ -4369,6 +4396,9 @@
           cumOutflowsNom,
           cumRealOutflows,
           cumVestedGrowthNom,
+          monthlySurrenderFee: m > 0 ? (stepRes.monthlySurrenderFee || 0) : 0,
+          cumSurrenderFee,
+          cumRealSurrenderFee,
           monthlyBurn: stepRes.monthlyBurn,
           monthlyTax: stepRes.monthlyTax,
           monthlyGrossSold: stepRes.monthlyGrossSold,
@@ -4453,6 +4483,9 @@
       renderSimLiquidationTable();
       renderSimWithdrawalsTable();
       if (typeof syncStressCapsuleTooltips === "function") syncStressCapsuleTooltips();
+      // Re-render the Market Correction subtext here too: it reports whether the correction lands
+      // inside the horizon, which depends on `simDrawdownStartMonth` recomputed just above.
+      if (typeof updateSimSummarySubtext === "function") updateSimSummarySubtext();
       scheduleSimIdleAudit();
     }
 
@@ -4647,11 +4680,16 @@
           }
 
           if (taxValEl && taxSubEl && mc.tax_to_ms) {
+            // Respect the Nominal/Real toggle like the historical-cohort card does.
             const tx = mc.tax_to_ms;
+            const mcEffPct = isReal ? tx.eff_tax_pct : (tx.eff_tax_nominal_pct ?? tx.eff_tax_pct);
+            const mcKeptPct = isReal ? tx.net_kept_pct : (tx.net_kept_nominal_pct ?? tx.net_kept_pct);
+            const mcCumTaxDisp = isReal ? tx.cum_tax_real : (tx.cum_tax_nominal ?? tx.cum_tax_real);
+            const mcDlrLower = isReal ? "today's $" : "nominal $";
             if (taxLblEl) taxLblEl.textContent = `★ Tax Efficiency — median path (To ${INV0.name}'s ${inv0TargetAge}th)`;
-            taxValEl.textContent = `${tx.net_kept_pct.toFixed(1)}% kept (${tx.eff_tax_pct.toFixed(1)}% eff.)`;
-            taxValEl.className = "kpi-val mono " + (tx.eff_tax_pct <= 12.0 ? "pos" : "neg");
-            if (taxSheltEl) taxSheltEl.textContent = `Median path cumulative tax to Age ${inv0TargetAge}: -${fmtUSD0(tx.cum_tax_real)} (today's $)`;
+            taxValEl.textContent = `${mcKeptPct.toFixed(1)}% kept (${mcEffPct.toFixed(1)}% eff.)`;
+            taxValEl.className = "kpi-val mono " + (mcEffPct <= 12.0 ? "pos" : "neg");
+            if (taxSheltEl) taxSheltEl.textContent = `Median path cumulative tax to Age ${inv0TargetAge}: -${fmtUSD0(mcCumTaxDisp)} (${mcDlrLower})`;
             taxSubEl.textContent = `Evaluated per path across ${pathCountLbl} Monte-Carlo simulations`;
           }
         }
@@ -4927,10 +4965,13 @@
         const tm = a.tax_model;
         const tw = String(a.tax_wrapper || "").toUpperCase();
         const rc = a.id ? resolveSimAssetForecast(a).risk_class : (a.default_risk_class || "");
-        if (tm === "CASH") return 0;
-        if (tm === "MUNI") return 1;
+        // Wrapper tiers are resolved BEFORE `tax_model`: a pre-tax or Roth sleeve that happens to be
+        // modelled as CASH / MUNI (e.g. an IRA money-market or an IRA muni ladder) must stay in its
+        // wrapper tier, never jump ahead of 0%-tax taxable cash into Tier 0/1.
         if (tw === "ROTH_IRA" || tm === "TAX_FREE") return 5;
         if (_SIM_PRETAX_WRAPPERS.has(tw) || tm === "ORDINARY_FULL") return 4;
+        if (tm === "CASH") return 0;
+        if (tm === "MUNI") return 1;
         const isDefensive = (
           a.rate_model === "fixed"
           || rc === "cash_fixed"
@@ -6250,6 +6291,8 @@
       const msRealVals = [];
       const msTaxRealVals = [];
       const msEffTaxVals = [];
+      const msTaxNomVals = [];
+      const msEffTaxNomVals = [];
       const endingReal = [];
       const depleteMonths = [];
       const endDeflator = sched[horizon].deflator;
@@ -6333,6 +6376,8 @@
           let lastTotal = 0.0;
           let pathMsGrossReal = 0.0;
           let pathMsTaxReal = 0.0;
+          let pathMsGrossNom = 0.0;
+          let pathMsTaxNom = 0.0;
 
           for (let m = 0; m <= horizon; m++) {
             const sc = sched[m];
@@ -6348,6 +6393,8 @@
               if (m <= msTargetMonth) {
                 pathMsGrossReal += stepRes.monthlyGrossSold / sc.deflator;
                 pathMsTaxReal += stepRes.monthlyTax / sc.deflator;
+                pathMsGrossNom += stepRes.monthlyGrossSold;
+                pathMsTaxNom += stepRes.monthlyTax;
               }
             }
             const needCp = cpI < checkpoints.length && m === checkpoints[cpI];
@@ -6379,6 +6426,8 @@
           depleteMonths.push(firstDeplete);
           msTaxRealVals.push(pathMsTaxReal);
           msEffTaxVals.push(pathMsGrossReal > 0 ? (pathMsTaxReal / pathMsGrossReal * 100.0) : 0.0);
+          msTaxNomVals.push(pathMsTaxNom);
+          msEffTaxNomVals.push(pathMsGrossNom > 0 ? (pathMsTaxNom / pathMsGrossNom * 100.0) : 0.0);
           pCursor++;
           ran++;
           if (ran >= minN && (_simNowMs() - t0) >= maxMs) break;
@@ -6414,6 +6463,10 @@
         const msEffSorted = msEffTaxVals.slice().sort((x, y) => x - y);
         const p50EffTax = msEffSorted.length ? Math.round(mcPercentile(msEffSorted, 0.50) * 10) / 10 : 0.0;
         const p50TaxReal = msTaxSorted.length ? Math.round(mcPercentile(msTaxSorted, 0.50) * 100) / 100 : 0.0;
+        const msTaxNomSorted = msTaxNomVals.slice().sort((x, y) => x - y);
+        const msEffNomSorted = msEffTaxNomVals.slice().sort((x, y) => x - y);
+        const p50EffTaxNom = msEffNomSorted.length ? Math.round(mcPercentile(msEffNomSorted, 0.50) * 10) / 10 : 0.0;
+        const p50TaxNom = msTaxNomSorted.length ? Math.round(mcPercentile(msTaxNomSorted, 0.50) * 100) / 100 : 0.0;
 
         const endSorted = endingReal.slice().sort((x, y) => x - y);
         let hi = mcPercentile(endSorted, 0.99);
@@ -6511,6 +6564,9 @@
             net_kept_pct: Math.round((100.0 - p50EffTax) * 10) / 10,
             eff_tax_pct: p50EffTax,
             cum_tax_real: Math.round(p50TaxReal),
+            net_kept_nominal_pct: Math.round((100.0 - p50EffTaxNom) * 10) / 10,
+            eff_tax_nominal_pct: p50EffTaxNom,
+            cum_tax_nominal: Math.round(p50TaxNom),
           },
           band,
           ending_real: {
@@ -7633,8 +7689,20 @@
         const downLbl = formatStressMonths(activeSpec.down_months, false);
         const bbLbl = formatStressMonths(activeSpec.broad_bounce_months, true);
         const sbLbl = formatStressMonths(activeSpec.stock_bounce_months, true);
-        corrHtml = `<b style="color:#fb7185;">${corrLbl}</b> &bull; Down <b style="color:#f8fafc;">${dispG}% / ${dispNg}%</b> (${downLbl}) &bull; Bounce <b style="color:#f8fafc;">${bbLbl}</b> Broad / <b style="color:#f8fafc;">${sbLbl}</b> Stock`;
-        corrTopShort = `<b style="color:#fb7185;">${corrLbl} (${dispG}% / ${dispNg}%, ${downLbl})</b>`;
+        // The correction is timed to the first drawdown month (worst-case sequence-of-returns risk).
+        // A work plan that covers the whole burn can push that past the 40-year horizon, in which
+        // case the crash never lands inside the projection — never let that read as an active shock.
+        const ddStart = Number(simDrawdownStartMonth) || 1;
+        if (ddStart > SIM_TOTAL_MONTHS) {
+          corrHtml = `<b style="color:#fbbf24;">${corrLbl} &bull; never occurs in this projection</b> &bull; the correction is timed to your first drawdown month, and work income covers the full budget past Year 40`;
+          corrTopShort = `<b style="color:#fbbf24;">${corrLbl} (outside horizon)</b>`;
+        } else {
+          const whenLbl = ddStart > 1
+            ? ` &bull; starts at first drawdown (Year ${(ddStart / 12).toFixed(1)})`
+            : "";
+          corrHtml = `<b style="color:#fb7185;">${corrLbl}</b> &bull; Down <b style="color:#f8fafc;">${dispG}% / ${dispNg}%</b> (${downLbl}) &bull; Bounce <b style="color:#f8fafc;">${bbLbl}</b> Broad / <b style="color:#f8fafc;">${sbLbl}</b> Stock${whenLbl}`;
+          corrTopShort = `<b style="color:#fb7185;">${corrLbl} (${dispG}% / ${dispNg}%, ${downLbl})</b>`;
+        }
       } else if (scen !== "none" && (simActiveModel === "range" || simActiveModel === "historical")) {
         const dormantLbl = scenNames[scen] || "Custom";
         corrHtml = `<b style="color:#f8fafc;">None</b> (applies when Simulation is None; ${dormantLbl} saved)`;
@@ -10196,6 +10264,9 @@
         const cumDepDisp = isReal ? (attrSrc.cumRealSchedDeposit || 0) : (attrSrc.cumSchedDeposit || 0);
         const cumInflowsDisp = cumVestedDisp + cumWorkDisp + cumDepDisp;
         const cumOutflowsDisp = isReal ? (attrSrc.cumRealOutflows || 0) : (attrSrc.cumOutflowsNom || 0);
+        // Carrier surrender charges are part of the outflow total but are neither a withdrawal
+        // nor a tax, so they get their own line whenever any were forfeited.
+        const cumSurrFeeDisp = isReal ? (attrSrc.cumRealSurrenderFee || 0) : (attrSrc.cumSurrenderFee || 0);
         const attrEndDisp = repBar
           ? ((repBar.totalVal || 0) * (isReal ? (1.0 / (repBar.deflator || 1.0)) : 1.0))
           : dispHeadline;
@@ -10228,9 +10299,14 @@
               <strong style="color:#38bdf8;">+${fmtUSD0(cumInflowsDisp)}</strong>
             </div>` : ""}
             <div style="display:flex;justify-content:space-between;gap:10px;font-size:10.8px;margin:1.2px 0;">
-              <span class="muted">&minus; Withdrawals &amp; Taxes</span>
+              <span class="muted">&minus; Withdrawals &amp; Taxes${cumSurrFeeDisp > 0.5 ? " (incl. surrender fees)" : ""}</span>
               <strong style="color:${cumOutflowsDisp > 0.5 ? '#fda4af' : '#94a3b8'};">${cumOutflowsDisp > 0.5 ? `-${fmtUSD0(cumOutflowsDisp)}` : "$0"}</strong>
             </div>
+            ${cumSurrFeeDisp > 0.5 ? `
+            <div style="display:flex;justify-content:space-between;gap:10px;font-size:10.3px;margin:1.2px 0;">
+              <span class="muted" style="padding-left:12px;">&#8627; Annuity surrender charges</span>
+              <strong style="color:#fda4af;">-${fmtUSD0(cumSurrFeeDisp)}</strong>
+            </div>` : ""}
             <div style="display:flex;justify-content:space-between;gap:10px;font-size:10.8px;margin:1.2px 0;">
               <span class="muted">${retLbl}</span>
               <strong style="color:${retCol};">${Math.abs(cumNetRetDisp) <= 0.5 ? "$0" : fmtSignedUSD0(cumNetRetDisp)}</strong>

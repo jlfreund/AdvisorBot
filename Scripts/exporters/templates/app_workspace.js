@@ -100,9 +100,7 @@
         cohortInflationMode: (cohortInflationMode === "flat" || cohortInflationMode === "nominal") ? "flat" : "real_cpi",
         cohortStartFrom: Math.round(Number(cohortStartFrom)),
         simMarriedFilingJointly: typeof simMarriedFilingJointly === "boolean" ? simMarriedFilingJointly : null,
-        simMinTaxBracketFloor: (simMinTaxBracketFloor != null && String(simMinTaxBracketFloor).trim() !== "" && String(simMinTaxBracketFloor).trim().toLowerCase().replace(/%/g, "") in FLOOR_TAXABLE_STARTS_MFJ)
-          ? String(simMinTaxBracketFloor).trim().toLowerCase().replace(/%/g, "")
-          : null,
+        simMinTaxBracketFloor: normalizeTaxBracketFloor(simMinTaxBracketFloor),
         simInvestor1RetirementAge: simInvestor1RetirementAge != null && Number.isFinite(Number(simInvestor1RetirementAge))
           ? Math.round(Number(simInvestor1RetirementAge))
           : null,
@@ -294,9 +292,24 @@
               const defRc = (simA && RISK_CLASSES_META[simA.default_risk_class]) ? simA.default_risk_class : "broad_equity";
               nextHf[fk] = { growth_pct: Math.max(-20, Math.min(25, entry)), risk_class: defRc };
             } else if (entry && typeof entry === "object") {
-              const g = Math.max(-20, Math.min(25, Number(entry.growth_pct) || 0));
               const simA = (BASE_SIM_ASSETS || []).find(a => a.id === fk || a.forecast_key === fk);
               const defRc = (simA && RISK_CLASSES_META[simA.default_risk_class]) ? simA.default_risk_class : "broad_equity";
+              // PARITY INVARIANT (lockstep with `canonicalize_model_settings` in `settings.py`):
+              // An entry that omits `growth_pct` (e.g. a fee-only / vol-only / risk-class-only patch from
+              // `holdings__control_live_ui`) MUST inherit the holding's ingested baseline, NEVER collapse to 0%.
+              const defGpA = simA
+                ? (Number(
+                    simA.default_growth_pct != null
+                      ? simA.default_growth_pct
+                      : (String(simA.rate_model || "").toLowerCase() === "fixed"
+                          ? (simA.annual_rate_pct != null ? simA.annual_rate_pct : 4.0)
+                          : 0.0)
+                  ) || 0)
+                : 0;
+              const rawG = (entry.growth_pct != null && Number.isFinite(Number(entry.growth_pct)))
+                ? Number(entry.growth_pct)
+                : defGpA;
+              const g = Math.max(-20, Math.min(25, rawG));
               const rc = RISK_CLASSES_META[entry.risk_class] ? entry.risk_class : defRc;
               const outEntry = { growth_pct: g, risk_class: rc };
               if (entry.use_reference) outEntry.use_reference = true;
@@ -410,12 +423,7 @@
         if (typeof updateSimOptimismDOM === "function") updateSimOptimismDOM();
 
         simMarriedFilingJointly = typeof snap.simMarriedFilingJointly === "boolean" ? snap.simMarriedFilingJointly : null;
-        if (snap.simMinTaxBracketFloor != null && String(snap.simMinTaxBracketFloor).trim() !== "") {
-          const _fkSnap = String(snap.simMinTaxBracketFloor).trim().toLowerCase().replace(/%/g, "");
-          simMinTaxBracketFloor = (_fkSnap in FLOOR_TAXABLE_STARTS_MFJ) ? _fkSnap : null;
-        } else {
-          simMinTaxBracketFloor = null;
-        }
+        simMinTaxBracketFloor = normalizeTaxBracketFloor(snap.simMinTaxBracketFloor);
         const _famsForCap = Array.isArray(PROJECT_CFG.family_members) ? PROJECT_CFG.family_members : [];
         const _ssnFamsForCap = _famsForCap.filter(m => m && m.is_ssn_contributor);
         const _capSrc0 = _ssnFamsForCap[0] || INV0 || _famsForCap[0];
@@ -534,6 +542,11 @@
           mcReturnModel = snap.mcReturnModel === "historical" ? "historical" : "normal";
           mcSingleStockCorr = Math.max(-0.99, Math.min(0.99, Number(snap.mcSingleStockCorr ?? snap.mcGoogRestCorr ?? MC_REF_CORR)));
           mcGoogRestCorr = mcSingleStockCorr;
+          // Pinned at 500: there is no user-facing path-count control (the slider was removed),
+          // and an old save carrying a different count must not silently change the Monte Carlo.
+          // The Python engine DOES honor an explicit `mcSimulations` override (clamped to [1, 2000]
+          // by `_SCALAR_BOUNDS` in `settings.py`) as a server-side performance knob, so a non-500
+          // value changes an MCP/CLI result only and is deliberately not reproducible on screen.
           mcSimulations = 500;
           mcSuccessThresholdUsd = Math.max(0, Math.round(Number(snap.mcSuccessThresholdUsd ?? 0)));
           cohortCenterMode = snap.cohortCenterMode === "raw" ? "raw" : "anchor";
@@ -4524,10 +4537,7 @@
 
     function syncSimTaxControls() {
       if (typeof simMarriedFilingJointly !== "boolean") simMarriedFilingJointly = null;
-      if (simMinTaxBracketFloor != null) {
-        const fk = String(simMinTaxBracketFloor).trim().toLowerCase().replace(/%/g, "");
-        simMinTaxBracketFloor = (fk in FLOOR_TAXABLE_STARTS_MFJ) ? fk : null;
-      }
+      simMinTaxBracketFloor = normalizeTaxBracketFloor(simMinTaxBracketFloor);
       if (typeof updateSimBaselineSummary === "function") updateSimBaselineSummary();
     }
     window.syncSimTaxControls = syncSimTaxControls;

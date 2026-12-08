@@ -286,6 +286,95 @@ def parse_rmd_owner_index(raw_val: Any) -> int | None:
     return int(s)
 
 
+def normalize_tax_bracket_floor(raw_val: Any) -> str | None:
+    """
+    Normalize a Minimum Tax Bracket Floor input to a canonical bracket key (`"none"`, `"10"` .. `"37"`).
+
+    Accepts the UI/`Scenario` string form (`"32"`, `"32%"`), a bare number (`32`, `32.0`), and the
+    decimal-rate form an LLM may send (`0.32`); returns `None` for anything unrecognized so
+    `build_tax_schedule_cfg` falls back to the portfolio's `tax_rates.min_tax_bracket_floor`.
+    """
+    from valuation import federal_tax_2026
+
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    s = str(raw_val).strip().lower().replace("%", "")
+    if not s:
+        return None
+    if s in federal_tax_2026.FLOORS_JOINT:
+        return s
+    try:
+        num = float(s)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    if 0.0 < num < 1.0:
+        num *= 100.0
+    key = str(int(round(num)))
+    return key if key in federal_tax_2026.FLOORS_JOINT else None
+
+
+def _clamp_num(raw_val: Any, lo: float, hi: float | None, decimals: int | None) -> float | None:
+    """Clamp a scalar into `[lo, hi]` (open-ended when `hi is None`) and round to `decimals` (int when 0)."""
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    try:
+        num = float(raw_val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    num = max(lo, num if hi is None else min(hi, num))
+    if decimals is None:
+        return num
+    return float(round(num)) if decimals == 0 else round(num, decimals)
+
+
+# PARITY INVARIANT (lockstep with `applySettingsSnapshot` in `app_workspace.js`):
+# Every scalar simulator input is clamped to its slider domain and quantized to its slider step
+# at canonicalization time, so an out-of-range override from an MCP tool, a hand-edited Scenario,
+# or an LLM `settings_patch` produces the SAME projection in Python as in the browser.
+# Format: key -> (min, max | None for open-ended, decimals | None to skip rounding).
+_SCALAR_BOUNDS: dict[str, tuple[float, float | None, int | None]] = {
+    "simAnnualBurn": (0.0, None, 0),
+    "simInflationPct": (0.0, 6.0, 1),
+    "simHoldingsMultiplier": (0.0, 5.0, 2),
+    "simOptimismMultiplier": (-2.0, 2.0, None),
+    "ssnColaPct": (0.0, 6.0, 1),
+    "simCustomShockPct": (-90.0, 0.0, None),
+    "simCustomDownMonths": (3.0, 36.0, 0),
+    "simCustomBroadBounceMonths": (3.0, float(STRESS_NO_BOUNCE_MONTHS), 0),
+    "simCustomStockBounceMonths": (3.0, float(STRESS_NO_BOUNCE_MONTHS), 0),
+    "mcSingleStockVolPct": (0.0, 100.0, None),
+    "mcBroadEquityVolPct": (0.0, 100.0, None),
+    "mcSingleStockCorr": (-0.99, 0.99, None),
+    "mcSimulations": (1.0, 2000.0, 0),
+    "mcSuccessThresholdUsd": (0.0, None, 0),
+}
+
+_INT_SCALAR_KEYS = frozenset({
+    "simAnnualBurn",
+    "simCustomDownMonths",
+    "simCustomBroadBounceMonths",
+    "simCustomStockBounceMonths",
+    "mcSimulations",
+    "mcSuccessThresholdUsd",
+})
+
+
+def clamp_scalar_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    """Clamps/quantizes every `_SCALAR_BOUNDS` key in place (dropping unusable values to the default)."""
+    for key, (lo, hi, dec) in _SCALAR_BOUNDS.items():
+        if key not in settings:
+            continue
+        cleaned = _clamp_num(settings[key], lo, hi, dec)
+        if cleaned is None:
+            continue
+        settings[key] = int(cleaned) if key in _INT_SCALAR_KEYS else cleaned
+    return settings
+
+
 def normalize_half_lives(raw_half_lives: Any) -> dict[str, int]:
     """Retain finite per-holding settings in whole years within the slider range (1..30 yrs, 31 = Flat)."""
     return {
@@ -407,7 +496,9 @@ def default_settings_snapshot(cfg: dict[str, Any] | None = None) -> dict[str, An
     `holdingForecasts` starts empty `{}` so every untouched holding automatically resolves
     to its ingested `projected_return_pct` and `risk_class` baseline.
     """
-    _, ordered_buckets, claim_defaults, _ = _load_project_defaults(cfg)
+    # `ordered_buckets` is intentionally unused: `simAssetOrder` now starts empty and is resolved
+    # from the ingested buckets by `build_effective_settings` (see the `simAssetOrder` note below).
+    _, _ordered_buckets, claim_defaults, _ = _load_project_defaults(cfg)
     ref_burn = int((cfg or {}).get("reference_annual_burn") or (cfg or {}).get("retirement_annual_burn") or 50000)
     try:
         from valuation.simulator import compute_trailing_inflation_cagr
@@ -435,7 +526,11 @@ def default_settings_snapshot(cfg: dict[str, Any] | None = None) -> dict[str, An
         "simIncludeScheduledActions": True,
         "simBearShield": True,
         "simOrderPreset": "tax_optimal",
-        "simAssetOrder": list(ordered_buckets),
+        # Empty by default (matching `simAssetOrder = SIM_ASSETS.map(a => a.id)` + preset recompute in
+        # `app_workspace.js`): the liquidation order is derived from the INGESTED buckets via
+        # `simOrderPreset` in `build_effective_settings`. Seeding it from `project.json` pinned
+        # possibly-stale bucket ids to the front and silently demoted `tax_optimal` to payload order.
+        "simAssetOrder": [],
         "simScheduledActions": [],
         "simHypotheticalAssets": [],
         "simActiveModel": "single_path",
@@ -682,6 +777,9 @@ def canonicalize_model_settings(
         if k in src and src[k] is not None:
             base[k] = src[k]
 
+    clamp_scalar_settings(base)
+    base["simMinTaxBracketFloor"] = normalize_tax_bracket_floor(base.get("simMinTaxBracketFloor"))
+
     raw_hm = src.get("simHoldingsMultiplier")
     if raw_hm is not None and not isinstance(raw_hm, bool):
         try:
@@ -704,8 +802,16 @@ def canonicalize_model_settings(
     raw_cim = str(base.get("cohortInflationMode") or "real_cpi").strip().lower()
     base["cohortInflationMode"] = "flat" if raw_cim in ("flat", "nominal") else "real_cpi"
 
-    if src.get("cohortStartFrom") is None and "cohortStartFrom" in src:
+    # `cohortStartFrom` is a sentinel field: any negative / unusable value means "oldest available year".
+    raw_csf = base.get("cohortStartFrom")
+    if raw_csf is None or isinstance(raw_csf, bool):
         base["cohortStartFrom"] = -1
+    else:
+        try:
+            csf_i = int(round(float(raw_csf)))
+            base["cohortStartFrom"] = csf_i if csf_i >= 0 else -1
+        except (TypeError, ValueError):
+            base["cohortStartFrom"] = -1
 
     # Ensure any hypothetical asset IDs are present in simAssetOrder
     order_list = [str(x) for x in (base.get("simAssetOrder") or []) if x]
