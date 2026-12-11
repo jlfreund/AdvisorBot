@@ -79,6 +79,7 @@ def ingest_statements(
             continue
         try:
             stmt = plugin.parse(ctx)
+            plugin.verify_checksum(stmt, ctx, strict=True)
             parsed_batch.append((cand, stmt))
         except IngestError as exc:
             msg = f"Plugin {plugin.plugin_id} failed on {cand.rel_path}: {exc}"

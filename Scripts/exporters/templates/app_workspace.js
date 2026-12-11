@@ -4863,31 +4863,45 @@
       let stmtSummary = "Scanning statements\u2026";
       let stmtTip = "Scanning Statements/ directory for financial statements.";
       if (stLoaded) {
-        const c = _lastStatementsState.counts || { ingested: 0, ready: 0, unsupported: 0, parse_error: 0, total: 0 };
+        const c = _lastStatementsState.counts || { ingested: 0, ready: 0, unsupported: 0, parse_error: 0, ai_analyzing: 0, ai_chat: 0, total: 0 };
         const nIng = Number(c.ingested) || 0;
         const nReady = Number(c.ready) || 0;
         const nUnsup = Number(c.unsupported) || 0;
         const nErr = Number(c.parse_error) || 0;
-        const nTotal = Math.max(Number(c.total) || 0, nIng + nReady + nUnsup + nErr);
-        const errParts = [];
-        if (nUnsup > 0) errParts.push(`${nUnsup} Unsupported`);
-        if (nErr > 0) errParts.push(`${nErr} Parse Error${nErr === 1 ? "" : "s"}`);
+        const nAna = Number(c.ai_analyzing) || 0;
+        const nChat = Number(c.ai_chat) || 0;
+        const nTotal = Math.max(Number(c.total) || 0, nIng + nReady + nUnsup + nErr + nAna + nChat);
+        const extraParts = [];
+        if (nAna > 0) extraParts.push(`${nAna} AI Analyzing`);
+        if (nChat > 0) extraParts.push(`${nChat} AI Chat`);
+        if (nUnsup > 0) extraParts.push(`${nUnsup} Unsupported`);
+        if (nErr > 0) extraParts.push(`${nErr} Parse Error${nErr === 1 ? "" : "s"}`);
         if (nTotal === 0) {
           stmtStatus = "needs_review";
           stmtPillLabel = "No Statements";
           stmtSummary = "0 files in Statements/ \u2014 drop PDF/XLSX/JSON files to ingest";
           stmtTip = "No statement files found yet in Statements/. Drop statements in and click Ingest New Statements.";
+        } else if (nAna > 0) {
+          stmtStatus = "needs_review";
+          stmtPillLabel = "AI Analyzing\u2026";
+          stmtSummary = [`${nIng} Ingested`, `${nReady} Ready to Ingest`, ...extraParts].join(" \u2022 ");
+          stmtTip = `AI triage is analyzing ${nAna} flagged statement${nAna === 1 ? "" : "s"} behind Privacy Shield.`;
+        } else if (nChat > 0) {
+          stmtStatus = "incomplete";
+          stmtPillLabel = `${nChat} Need${nChat === 1 ? "s" : ""} AI Chat`;
+          stmtSummary = [`${nIng} Ingested`, `${nReady} Ready to Ingest`, ...extraParts].join(" \u2022 ");
+          stmtTip = `${nChat} statement${nChat === 1 ? "" : "s"} flagged an issue. Click the AI Chat capsule on a row to resolve it.`;
         } else if (nReady > 0) {
           stmtStatus = "needs_review";
           stmtPillLabel = `Ingest ${nReady} New Statement${nReady === 1 ? "" : "s"}`;
-          stmtSummary = [`${nIng} Ingested`, `${nReady} Ready to Ingest`, ...errParts].join(" \u2022 ");
+          stmtSummary = [`${nIng} Ingested`, `${nReady} Ready to Ingest`, ...extraParts].join(" \u2022 ");
           stmtTip = `${nReady} statement${nReady === 1 ? "" : "s"} validated and ready \u2014 click Ingest New Statements to import.`;
         } else if (nErr > 0 || nUnsup > 0) {
           stmtStatus = "incomplete";
           stmtPillLabel = nErr > 0
             ? `${nErr} Parse Error${nErr === 1 ? "" : "s"}`
             : `${nUnsup} Unsupported`;
-          stmtSummary = [`${nIng} Ingested`, "0 Ready", ...errParts].join(" \u2022 ");
+          stmtSummary = [`${nIng} Ingested`, "0 Ready", ...extraParts].join(" \u2022 ");
           stmtTip = nErr > 0
             ? `${nErr} file${nErr === 1 ? "" : "s"} matched a parser but failed during dry-run validation.`
             : `${nUnsup} file${nUnsup === 1 ? "" : "s"} did not match any registered statement parser.`;
@@ -6272,6 +6286,7 @@
     }
 
     async function closeProjectSettingsDialog() {
+      _stopStmtTriagePolling();
       await _flushProjectAutoSave();
       const bd = document.getElementById("project-settings-backdrop");
       if (bd) bd.classList.remove("open");
@@ -6812,8 +6827,61 @@
     }
 
     let _statementsFetchSeq = 0;
+    let _lastStatementsFiles = [];
+    let _stmtTriagePollTimer = null;
+    let _stmtTriageAutoTriggeredFor = "";
 
-    async function fetchPortfolioStatements(pid) {
+    function _stopStmtTriagePolling() {
+      if (_stmtTriagePollTimer) {
+        clearTimeout(_stmtTriagePollTimer);
+        _stmtTriagePollTimer = null;
+      }
+    }
+
+    function _scheduleStmtTriagePoll(targetPid, jobId) {
+      _stopStmtTriagePolling();
+      _stmtTriagePollTimer = setTimeout(async () => {
+        try {
+          const { ok, data } = await apiJson(
+            `/api/portfolio/statements/triage/status?portfolio_id=${encodeURIComponent(targetPid)}&job_id=${encodeURIComponent(jobId || "")}`
+          );
+          if (ok && data && data.job && data.job.status === "running") {
+            await fetchPortfolioStatements(targetPid, { skipAutoTriage: true });
+            _scheduleStmtTriagePoll(targetPid, jobId);
+          } else {
+            await fetchPortfolioStatements(targetPid, { skipAutoTriage: true });
+          }
+        } catch (_e) {
+          _stopStmtTriagePolling();
+        }
+      }, 1500);
+    }
+
+    async function launchStatementAiChat(fileIdx) {
+      const f = _lastStatementsFiles[fileIdx];
+      if (!f) return;
+      const promptText = String(f.ai_prompt || "").trim();
+      if (!promptText) return;
+      await closeProjectSettingsDialog();
+      toggleAiChatPane(true);
+      sendQuickAiPrompt(promptText);
+    }
+
+    function _ensureStmtTableDelegation() {
+      const tableBody = document.getElementById("proj-statements-table-body");
+      if (!tableBody || tableBody._stmtDelegated) return;
+      tableBody._stmtDelegated = true;
+      tableBody.addEventListener("click", (evt) => {
+        const btn = evt.target && evt.target.closest ? evt.target.closest("[data-stmt-ai-chat-idx]") : null;
+        if (!btn) return;
+        const idx = parseInt(btn.getAttribute("data-stmt-ai-chat-idx"), 10);
+        if (Number.isFinite(idx)) {
+          launchStatementAiChat(idx);
+        }
+      });
+    }
+
+    async function fetchPortfolioStatements(pid, opts = {}) {
       const tableBody = document.getElementById("proj-statements-table-body");
       const countPill = document.getElementById("proj-statements-count-pill");
       const dirLabel = document.getElementById("proj-statements-dir-label");
@@ -6822,6 +6890,7 @@
       const targetPid = pid || _editingPortfolioId || (_portfoliosBundle && _portfoliosBundle.active_portfolio_id);
 
       if (!targetPid) return;
+      _ensureStmtTableDelegation();
       const reqSeq = ++_statementsFetchSeq;
       if (dirLabel) dirLabel.textContent = `Portfolios/${targetPid}/Statements/`;
 
@@ -6834,17 +6903,22 @@
         if (!data || !data.ok) throw new Error((data && data.error) || "Failed to load statements");
 
         const files = Array.isArray(data.files) ? data.files : [];
+        _lastStatementsFiles = files;
         const rawCounts = data.counts || {};
         const nIng = rawCounts.ingested != null ? Number(rawCounts.ingested) : files.filter(f => f && f.status === "Ingested").length;
         const nReady = rawCounts.ready != null ? Number(rawCounts.ready) : files.filter(f => f && f.status === "Ready to Ingest").length;
         const nUnsup = rawCounts.unsupported != null ? Number(rawCounts.unsupported) : files.filter(f => f && f.status === "Unsupported").length;
         const nErr = rawCounts.parse_error != null ? Number(rawCounts.parse_error) : files.filter(f => f && f.status === "Parse Error").length;
+        const nAna = rawCounts.ai_analyzing != null ? Number(rawCounts.ai_analyzing) : files.filter(f => f && f.status === "AI Analyzing\u2026").length;
+        const nChat = rawCounts.ai_chat != null ? Number(rawCounts.ai_chat) : files.filter(f => f && f.status === "AI Chat").length;
         const counts = {
           ingested: nIng,
           ready: nReady,
           unsupported: nUnsup,
           parse_error: nErr,
-          total: Math.max(Number(rawCounts.total) || 0, nIng + nReady + nUnsup + nErr, files.length),
+          ai_analyzing: nAna,
+          ai_chat: nChat,
+          total: Math.max(Number(rawCounts.total) || 0, nIng + nReady + nUnsup + nErr + nAna + nChat, files.length),
         };
         _lastStatementsState = { pid: activeEditingPid || targetPid, loaded: true, counts };
         syncPortfolioCollapsibleHeaders(false);
@@ -6853,12 +6927,19 @@
           countPill.textContent = `${files.length} File${files.length === 1 ? "" : "s"}`;
         }
         if (summaryEl) {
-          summaryEl.innerHTML = `
-            <span style="color:#94a3b8;">${counts.ingested} Ingested</span> &bull; 
-            <span style="color:${counts.ready > 0 ? '#34d399' : '#64748b'};font-weight:${counts.ready > 0 ? '700' : '400'};">${counts.ready} Ready to Ingest</span> &bull; 
-            <span style="color:${counts.unsupported > 0 ? '#f87171' : '#64748b'};">${counts.unsupported} Unsupported</span> &bull; 
-            <span style="color:${counts.parse_error > 0 ? '#fb923c' : '#64748b'};">${counts.parse_error} Parse Error${counts.parse_error === 1 ? "" : "s"}</span>
-          `;
+          const parts = [
+            `<span style="color:#94a3b8;">${counts.ingested} Ingested</span>`,
+            `<span style="color:${counts.ready > 0 ? '#34d399' : '#64748b'};font-weight:${counts.ready > 0 ? '700' : '400'};">${counts.ready} Ready to Ingest</span>`,
+            `<span style="color:${counts.unsupported > 0 ? '#f87171' : '#64748b'};">${counts.unsupported} Unsupported</span>`,
+            `<span style="color:${counts.parse_error > 0 ? '#fb923c' : '#64748b'};">${counts.parse_error} Parse Error${counts.parse_error === 1 ? "" : "s"}</span>`,
+          ];
+          if (counts.ai_analyzing > 0) {
+            parts.push(`<span style="color:#60a5fa;font-weight:700;">${counts.ai_analyzing} AI Analyzing</span>`);
+          }
+          if (counts.ai_chat > 0) {
+            parts.push(`<span style="color:#c084fc;font-weight:700;">${counts.ai_chat} AI Chat</span>`);
+          }
+          summaryEl.innerHTML = parts.join(" &bull; ");
         }
 
         // Manage Ingest New Statements button state (enabled when Ready to Ingest statements exist)
@@ -6898,26 +6979,46 @@
           if (f.status === "Ingested") {
             capsuleHtml = `<span class="pill mono" style="background:#334155;color:#cbd5e1;border:1px solid #475569;font-size:10.5px;padding:2px 8px;border-radius:12px;font-weight:600;display:inline-block;" title="Already ingested into your local portfolio store">Ingested</span>`;
           } else if (f.status === "Ready to Ingest") {
-            capsuleHtml = `<span class="pill mono" style="background:rgba(16,185,129,0.22);color:#34d399;border:1px solid rgba(16,185,129,0.55);font-size:10.5px;padding:2px 8px;border-radius:12px;font-weight:600;display:inline-block;" title="Validated via dry run \u2014 click Ingest New Statements to import">Ready to Ingest</span>`;
+            const noteTip = f.ai_triage_note ? ` (${f.ai_triage_note})` : "";
+            capsuleHtml = `<span class="pill mono" style="background:rgba(16,185,129,0.22);color:#34d399;border:1px solid rgba(16,185,129,0.55);font-size:10.5px;padding:2px 8px;border-radius:12px;font-weight:600;display:inline-block;" title="${escHtml('Validated via dry run \u2014 click Ingest New Statements to import' + noteTip)}">Ready to Ingest</span>`;
+          } else if (f.status === "AI Analyzing\u2026") {
+            capsuleHtml = `<span class="pill mono" style="background:rgba(59,130,246,0.22);color:#60a5fa;border:1px solid rgba(59,130,246,0.55);font-size:10.5px;padding:2px 8px;border-radius:12px;font-weight:600;display:inline-block;" title="AI triage is analyzing statement flags behind Privacy Shield">AI Analyzing&hellip;</span>`;
+          } else if (f.status === "AI Chat") {
+            capsuleHtml = `<button type="button" data-stmt-ai-chat-idx="${idx}" class="pill mono" style="background:rgba(168,85,247,0.22);color:#c084fc;border:1px solid rgba(168,85,247,0.55);font-size:10.5px;padding:2px 9px;border-radius:12px;font-weight:700;display:inline-block;cursor:pointer;" title="${escHtml((f.ai_triage_note || f.error || 'Click to open AI Chat and resolve this statement issue'))}">&#128172; AI Chat</button>`;
           } else if (f.status === "Parse Error") {
-            capsuleHtml = `<span class="pill mono" style="background:rgba(249,115,22,0.20);color:#fb923c;border:1px solid rgba(249,115,22,0.50);font-size:10.5px;padding:2px 8px;border-radius:12px;font-weight:600;display:inline-block;" title="${escHtml(f.error || 'Matched a parser, but failed during dry-run validation')}">Parse Error</span>`;
+            capsuleHtml = `<button type="button" data-stmt-ai-chat-idx="${idx}" class="pill mono" style="background:rgba(249,115,22,0.20);color:#fb923c;border:1px solid rgba(249,115,22,0.50);font-size:10.5px;padding:2px 8px;border-radius:12px;font-weight:600;display:inline-block;cursor:pointer;" title="${escHtml((f.error || 'Matched a parser, but failed during dry-run validation') + ' \u2014 click to open AI Chat')}">Parse Error</button>`;
           } else {
-            capsuleHtml = `<span class="pill mono" style="background:rgba(239,68,68,0.18);color:#f87171;border:1px solid rgba(239,68,68,0.45);font-size:10.5px;padding:2px 8px;border-radius:12px;font-weight:600;display:inline-block;" title="${escHtml(f.error || 'No registered parser recognized this file format')}">Unsupported</span>`;
+            capsuleHtml = `<button type="button" data-stmt-ai-chat-idx="${idx}" class="pill mono" style="background:rgba(239,68,68,0.18);color:#f87171;border:1px solid rgba(239,68,68,0.45);font-size:10.5px;padding:2px 8px;border-radius:12px;font-weight:600;display:inline-block;cursor:pointer;" title="${escHtml((f.error || 'No registered parser recognized this file format') + ' \u2014 click to open AI Chat')}">Unsupported</button>`;
           }
 
           const rowBg = idx % 2 === 1 ? "background:rgba(15,23,42,0.4);" : "";
-          const icon = f.filename.endsWith(".pdf") ? "📄" : (f.filename.endsWith(".xlsx") ? "📊" : (f.filename.endsWith(".xml") ? "📜" : "📋"));
-          
+          const icon = f.filename.endsWith(".pdf") ? "\ud83d\udcc4" : (f.filename.endsWith(".xlsx") ? "\ud83d\udcca" : (f.filename.endsWith(".xml") ? "\ud83d\udcdc" : "\ud83d\udccb"));
+          const subMeta = [];
+          if (f.position_count != null && f.status === "Ready to Ingest") {
+            subMeta.push(`${f.position_count} pos`);
+          }
+          if (f.ai_triage_note) {
+            subMeta.push(f.ai_triage_note);
+          } else if (Array.isArray(f.diagnostics) && f.diagnostics.length > 0 && f.status !== "Ready to Ingest") {
+            subMeta.push(f.diagnostics[0].message || f.diagnostics[0].code);
+          }
+          const subMetaHtml = subMeta.length > 0
+            ? `<div style="font-size:10.5px;color:#94a3b8;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${escHtml(subMeta.join(' | '))}">${escHtml(subMeta.join(' \u2022 '))}</div>`
+            : "";
+
           return `
             <tr style="border-bottom:1px solid #1e293b;${rowBg}">
               <td style="padding:8px 12px;color:#f1f5f9;">
                 <div style="display:flex;align-items:center;gap:7px;min-width:0;">
                   <span style="font-size:13px;flex-shrink:0;">${icon}</span>
-                  <span class="mono" style="font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${escHtml(f.filename)}">${escHtml(f.filename)}</span>
+                  <div style="min-width:0;flex:1;">
+                    <div class="mono" style="font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${escHtml(f.filename)}">${escHtml(f.filename)}</div>
+                    ${subMetaHtml}
+                  </div>
                 </div>
               </td>
               <td style="padding:8px 12px;color:#94a3b8;white-space:nowrap;" class="mono">
-                ${escHtml(f.date || "—")}
+                ${escHtml(f.date || "\u2014")}
               </td>
               <td style="padding:8px 12px;text-align:center;white-space:nowrap;">
                 ${capsuleHtml}
@@ -6925,6 +7026,25 @@
             </tr>
           `;
         }).join("");
+
+        // Auto-engage background 3-tier AI triage when flagged/unrecognized statements exist and LLM is configured
+        if (data.active_triage_job && data.active_triage_job.status === "running") {
+          _scheduleStmtTriagePoll(targetPid, data.active_triage_job.job_id);
+        } else if (!opts.skipAutoTriage && data.can_auto_triage && Number(data.needs_triage_count || 0) > 0) {
+          const sigKey = `${targetPid}:${files.filter(f => f.needs_triage).map(f => f.sha256 || f.filename).join(",")}`;
+          if (_stmtTriageAutoTriggeredFor !== sigKey) {
+            _stmtTriageAutoTriggeredFor = sigKey;
+            try {
+              const tRes = await apiJson("/api/portfolio/statements/triage", {
+                body: { portfolio_id: targetPid },
+              });
+              if (tRes.ok && tRes.data && tRes.data.ok && tRes.data.job) {
+                await fetchPortfolioStatements(targetPid, { skipAutoTriage: true });
+                _scheduleStmtTriagePoll(targetPid, tRes.data.job.job_id);
+              }
+            } catch (_e) {}
+          }
+        }
       } catch (err) {
         if (tableBody) {
           tableBody.innerHTML = `
@@ -6940,6 +7060,7 @@
 
     async function rescanPortfolioStatements() {
       const pid = _editingPortfolioId || (_portfoliosBundle && _portfoliosBundle.active_portfolio_id);
+      _stmtTriageAutoTriggeredFor = "";
       const rescanBtn = document.getElementById("proj-statements-rescan-btn");
       const rescanLbl = document.getElementById("proj-statements-rescan-lbl");
       if (rescanBtn) rescanBtn.disabled = true;

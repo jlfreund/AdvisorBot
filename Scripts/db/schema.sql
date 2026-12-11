@@ -237,3 +237,19 @@ CREATE TABLE IF NOT EXISTS holding_forecasts_baseline (
 
 CREATE INDEX IF NOT EXISTS idx_holding_forecasts_sec ON holding_forecasts_baseline(security_id);
 
+CREATE TABLE IF NOT EXISTS statement_triage_cache (
+    sha256_hash TEXT NOT NULL,
+    plugin_id TEXT NOT NULL DEFAULT '',
+    diagnostic_sig TEXT NOT NULL,
+    tier INTEGER NOT NULL,                   -- 1 = CLEARED, 2 = UPGRADED, 3 = AI_CHAT
+    verdict TEXT NOT NULL,                   -- 'CLEARED' | 'UPGRADED' | 'AI_CHAT'
+    summary TEXT NOT NULL,
+    prompt_md TEXT,                          -- Redacted prompt for Tier 3 AI Chat escalation
+    upgraded_plugin_path TEXT,               -- Relative path inside Portfolios/<pid>/Plugins/ if Tier 2 upgraded
+    model_label TEXT,
+    created_at_iso TEXT NOT NULL,
+    PRIMARY KEY (sha256_hash, plugin_id, diagnostic_sig)
+);
+
+CREATE INDEX IF NOT EXISTS idx_stmt_triage_hash ON statement_triage_cache(sha256_hash);
+

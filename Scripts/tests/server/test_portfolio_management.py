@@ -1512,7 +1512,7 @@ console.log(JSON.stringify({
                 self.assertEqual(demo_res["portfolio_id"], "demo_portfolio")
                 self.assertEqual(
                     demo_res["counts"],
-                    {"ingested": 2, "ready": 1, "unsupported": 1, "parse_error": 1, "total": 5},
+                    {"ingested": 2, "ready": 1, "unsupported": 1, "parse_error": 1, "ai_analyzing": 0, "ai_chat": 0, "total": 5},
                 )
                 self.assertEqual(extracted_pdfs, [])
 

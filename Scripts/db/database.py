@@ -486,3 +486,77 @@ class PortfolioDB:
         self.conn.commit()
         row = self.conn.execute("SELECT * FROM holding_preferences WHERE holding_key = ?", (holding_key,)).fetchone()
         return dict(row) if row else {}
+
+    # --- Statement AI Triage Cache ---
+
+    def get_triage_verdict(
+        self,
+        sha256_hash: str,
+        plugin_id: str | None,
+        diagnostic_sig: str,
+    ) -> dict[str, Any] | None:
+        self.ensure_schema()
+        row = self.conn.execute(
+            """
+            SELECT *
+              FROM statement_triage_cache
+             WHERE sha256_hash = ? AND plugin_id = ? AND diagnostic_sig = ?
+            """,
+            (sha256_hash, str(plugin_id or ""), diagnostic_sig),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def get_all_triage_verdicts(self) -> dict[tuple[str, str, str], dict[str, Any]]:
+        self.ensure_schema()
+        rows = self.conn.execute("SELECT * FROM statement_triage_cache").fetchall()
+        return {
+            (str(r["sha256_hash"]), str(r["plugin_id"]), str(r["diagnostic_sig"])): dict(r)
+            for r in rows
+        }
+
+    def save_triage_verdict(
+        self,
+        *,
+        sha256_hash: str,
+        plugin_id: str | None,
+        diagnostic_sig: str,
+        tier: int,
+        verdict: str,
+        summary: str,
+        prompt_md: str | None = None,
+        upgraded_plugin_path: str | None = None,
+        model_label: str | None = None,
+    ) -> dict[str, Any]:
+        self.ensure_schema()
+        now_iso = utc_now_iso()
+        pid_key = str(plugin_id or "")
+        self.conn.execute(
+            """
+            INSERT INTO statement_triage_cache (
+                sha256_hash, plugin_id, diagnostic_sig, tier, verdict, summary,
+                prompt_md, upgraded_plugin_path, model_label, created_at_iso
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(sha256_hash, plugin_id, diagnostic_sig) DO UPDATE SET
+                tier = excluded.tier,
+                verdict = excluded.verdict,
+                summary = excluded.summary,
+                prompt_md = excluded.prompt_md,
+                upgraded_plugin_path = excluded.upgraded_plugin_path,
+                model_label = excluded.model_label,
+                created_at_iso = excluded.created_at_iso
+            """,
+            (
+                sha256_hash,
+                pid_key,
+                diagnostic_sig,
+                int(tier),
+                str(verdict),
+                str(summary),
+                prompt_md,
+                upgraded_plugin_path,
+                model_label,
+                now_iso,
+            ),
+        )
+        self.conn.commit()
+        return self.get_triage_verdict(sha256_hash, pid_key, diagnostic_sig) or {}

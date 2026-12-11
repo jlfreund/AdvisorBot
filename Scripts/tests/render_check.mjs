@@ -734,7 +734,7 @@ await page.evaluate(async () => {
     }
     const pillTxt = pill.textContent.trim();
     if (id === 'proj-statements-section') {
-      if (!/^(Scanning…|No Statements|✓ All Ingested|\d+ Unsupported|\d+ Parse Errors?|Ingest \d+ New Statements?)$/.test(pillTxt)) {
+      if (!/^(Scanning…|No Statements|✓ All Ingested|AI Analyzing…|\d+ Unsupported|\d+ Parse Errors?|\d+ Needs? AI Chat|Ingest \d+ New Statements?)$/.test(pillTxt)) {
         throw new Error(`Unexpected statements status capsule text in #${id}: "${pillTxt}"`);
       }
     } else if (!['Incomplete', 'Needs Review', '✓ Completed'].includes(pillTxt)) {

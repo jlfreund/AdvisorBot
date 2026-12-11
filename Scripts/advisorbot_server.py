@@ -3081,11 +3081,104 @@ def handle_save_project_settings(body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_STMT_TRIAGE_LOCK = threading.Lock()
+_STMT_TRIAGE_JOBS: dict[str, dict[str, Any]] = {}
+
+
+def start_statement_triage_job(
+    portfolio_id: str | None = None,
+    *,
+    target_sha256s: list[str] | None = None,
+    model_id: str | None = None,
+    allow_tier2_upgrade: bool = True,
+) -> dict[str, Any]:
+    """Starts an asynchronous 3-tier AI statement triage job for flagged/unrecognized statements."""
+    from config import get_active_portfolio_id
+    from ingest.triage import triage_portfolio_statements
+
+    pid = (portfolio_id or get_active_portfolio_id() or "").strip()
+    if not pid:
+        return {"ok": False, "error": "No portfolio specified"}
+    if _active_demo_privacy_cfg() is not None:
+        return {"ok": False, "error": "Statement AI triage is disabled in Demo Mode."}
+
+    with _STMT_TRIAGE_LOCK:
+        for existing in _STMT_TRIAGE_JOBS.values():
+            if existing.get("portfolio_id") == pid and existing.get("status") == "running":
+                return {"ok": True, "already_running": True, "job": dict(existing)}
+
+        job_id = f"triage_{int(time.time() * 1000)}"
+        job: dict[str, Any] = {
+            "job_id": job_id,
+            "portfolio_id": pid,
+            "status": "running",
+            "current_sha256": None,
+            "current_rel_path": None,
+            "completed": 0,
+            "total": 0,
+            "triaged": [],
+            "error": None,
+        }
+        _STMT_TRIAGE_JOBS[job_id] = job
+
+    def _progress(ev: dict[str, Any]) -> None:
+        with _STMT_TRIAGE_LOCK:
+            j = _STMT_TRIAGE_JOBS.get(job_id)
+            if j:
+                j["current_sha256"] = ev.get("current_sha256")
+                j["current_rel_path"] = ev.get("rel_path")
+                j["completed"] = int(ev.get("index") or 0)
+                j["total"] = int(ev.get("total") or 0)
+
+    def _worker() -> None:
+        try:
+            res = triage_portfolio_statements(
+                pid,
+                target_sha256s=set(target_sha256s) if target_sha256s else None,
+                model_id=model_id,
+                allow_tier2_upgrade=allow_tier2_upgrade,
+                on_progress=_progress,
+            )
+            with _STMT_TRIAGE_LOCK:
+                j = _STMT_TRIAGE_JOBS.get(job_id)
+                if j:
+                    j["status"] = "completed" if res.get("ok") else "error"
+                    j["triaged"] = res.get("triaged") or []
+                    j["error"] = res.get("error")
+                    j["current_sha256"] = None
+                    j["completed"] = j["total"]
+        except Exception as exc:
+            with _STMT_TRIAGE_LOCK:
+                j = _STMT_TRIAGE_JOBS.get(job_id)
+                if j:
+                    j["status"] = "error"
+                    j["error"] = str(exc)
+                    j["current_sha256"] = None
+
+    t = threading.Thread(target=_worker, daemon=True, name=f"stmt-triage-{pid}")
+    t.start()
+    return {"ok": True, "job": dict(job)}
+
+
+def get_statement_triage_status(portfolio_id: str | None = None, job_id: str | None = None) -> dict[str, Any]:
+    from config import get_active_portfolio_id
+
+    pid = (portfolio_id or get_active_portfolio_id() or "").strip()
+    with _STMT_TRIAGE_LOCK:
+        if job_id and job_id in _STMT_TRIAGE_JOBS:
+            return {"ok": True, "job": dict(_STMT_TRIAGE_JOBS[job_id])}
+        matches = [dict(j) for j in _STMT_TRIAGE_JOBS.values() if not pid or j.get("portfolio_id") == pid]
+    if not matches:
+        return {"ok": True, "job": None}
+    matches.sort(key=lambda j: str(j.get("job_id") or ""), reverse=True)
+    return {"ok": True, "job": matches[0]}
+
+
 def handle_list_statements(portfolio_id: str | None = None) -> dict[str, Any]:
     """
-    Scans Portfolios/<pid>/Statements/*, checks SQLite ingested_files, and runs parser dry runs
-    emitting pass/fail signals to classify files as 'Ingested' (Gray), 'Ready to Ingest' (Green),
-    'Unsupported' (Red), or 'Parse Error' (Orange).
+    Scans Portfolios/<pid>/Statements/*, checks SQLite ingested_files and triage cache, and
+    runs pessimistic parser dry runs to classify files as 'Ingested', 'Ready to Ingest',
+    'Unsupported', 'Parse Error', 'AI Analyzing…', or 'AI Chat'.
     """
     from datetime import datetime
     from config import (
@@ -3097,10 +3190,15 @@ def handle_list_statements(portfolio_id: str | None = None) -> dict[str, Any]:
         load_config,
     )
     from db.database import PortfolioDB
+    from ingest.audit import compute_diagnostic_signature, serialize_diagnostics
+    from ingest.errors import IngestDiagnostic
     from ingest.scanner import compute_sha256
     from ingest.framework import IngestContext
     from ingest.plugins import build_default_registry
     from ingest.pdf_reader import extract_pdf_pages_batch
+    from ingest.redactor import StatementRedactor
+    from ingest.triage import build_fallback_ai_chat_prompt, has_available_triage_llm
+    from privacy import load_privacy_config
 
     pid = (portfolio_id or get_active_portfolio_id() or "").strip()
     if not pid:
@@ -3128,187 +3226,374 @@ def handle_list_statements(portfolio_id: str | None = None) -> dict[str, Any]:
                 "ready": 0,
                 "unsupported": 0,
                 "parse_error": 0,
+                "ai_analyzing": 0,
+                "ai_chat": 0,
                 "total": 0,
             },
             "has_ready": False,
+            "needs_triage_count": 0,
+            "can_auto_triage": False,
+            "active_triage_job": None,
         }
 
     db_path = get_default_db_path(pid)
     known_by_hash: dict[str, dict[str, Any]] = {}
     known_by_path: dict[str, dict[str, Any]] = {}
+    triage_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
+    db_conn: PortfolioDB | None = None
     if db_path.exists():
         try:
-            with PortfolioDB(db_path) as db:
-                known_by_hash = db.get_ingested_hashes()
-                known_by_path = db.get_ingested_by_path()
+            db_conn = PortfolioDB(db_path)
+            known_by_hash = db_conn.get_ingested_hashes()
+            known_by_path = db_conn.get_ingested_by_path()
+            triage_cache = db_conn.get_all_triage_verdicts()
         except Exception as exc:
             log.warning("Could not read ingested_files from %s: %s", db_path, exc)
+            if db_conn is not None:
+                db_conn.close()
+                db_conn = None
 
-    cfg = load_config(get_default_config_path(pid), portfolio_id=pid)
-    plugins_dir = pdir / "Plugins"
-    registry = build_default_registry(plugins_dir=plugins_dir if plugins_dir.exists() else None, cfg=cfg)
+    try:
+        cfg = load_config(get_default_config_path(pid), portfolio_id=pid)
+        plugins_dir = pdir / "Plugins"
+        registry = build_default_registry(plugins_dir=plugins_dir if plugins_dir.exists() else None, cfg=cfg)
+        privacy_cfg = demo_cfg if demo_cfg is not None else load_privacy_config(pid, auto_sync=True)
+        redactor = StatementRedactor(privacy_cfg, portfolio_id=pid)
 
-    sdir_resolved = sdir.resolve()
-    all_files = sorted(
-        p for p in sdir.rglob("*")
-        if not p.is_symlink()
-        and p.is_file()
-        and p.resolve().is_relative_to(sdir_resolved)
-        and not p.name.startswith(".")
-    )
+        active_job = None
+        running_sha: str | None = None
+        if demo_cfg is None:
+            st_job = get_statement_triage_status(pid).get("job")
+            if st_job and st_job.get("status") == "running":
+                active_job = st_job
+                running_sha = st_job.get("current_sha256")
 
-    investors = cfg.get("investors") or []
-    configured_ssn_files = set()
-    for inv in investors:
-        ssn_cfg = inv.get("ssn") or {}
-        for k in ("statement_file", "external_file"):
-            val = str(ssn_cfg.get(k) or "").strip()
-            if val:
-                configured_ssn_files.add(val)
-                configured_ssn_files.add(Path(val).name)
-        if ssn_cfg.get("annual_earnings"):
-            configured_ssn_files.add("social-security-statement.xml")
-
-    # Pass 1: classify files by content hash / path / configured SSA filename BEFORE extracting PDFs
-    pre_entries: list[dict[str, Any]] = []
-    unprocessed_pdfs: list[Path] = []
-    for p in all_files:
-        rel_path = str(p.relative_to(sdir))
-        sha256 = compute_sha256(p)
-        st = p.stat()
-        file_size = st.st_size
-        mtime_date = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d")
-        rec = known_by_hash.get(sha256) or known_by_path.get(str(p.resolve()))
-
-        is_processed = False
-        date_str = None
-        doc_type = None
-        if rec is not None:
-            is_processed = True
-            date_str = rec.get("statement_as_of_date") or rec.get("period_start") or mtime_date
-            doc_type = rec.get("doc_type")
-        elif p.name in configured_ssn_files or rel_path in configured_ssn_files:
-            is_processed = True
-            doc_type = "SSA_XML"
-            try:
-                res_ssa = parse_ssa_xml_path(p, portfolio_id=pid)
-                if res_ssa.get("ok") and res_ssa.get("max_year"):
-                    date_str = f"{res_ssa['max_year']}-12-31"
-            except Exception:
-                pass
-            date_str = date_str or mtime_date
-
-        if not is_processed and p.suffix.lower() == ".pdf":
-            unprocessed_pdfs.append(p)
-        pre_entries.append({
-            "path": p,
-            "rel_path": rel_path,
-            "sha256": sha256,
-            "size": file_size,
-            "mtime_date": mtime_date,
-            "is_processed": is_processed,
-            "date_str": date_str,
-            "doc_type": doc_type,
-        })
-
-    pages_map = extract_pdf_pages_batch(unprocessed_pdfs) if unprocessed_pdfs else {}
-
-    files_out = []
-    for item in pre_entries:
-        p = item["path"]
-        rel_path = item["rel_path"]
-        sha256 = item["sha256"]
-        file_size = item["size"]
-        mtime_date = item["mtime_date"]
-
-        if item["is_processed"]:
-            files_out.append({
-                "filename": rel_path,
-                "name": p.name,
-                "rel_path": rel_path,
-                "date": item["date_str"] or mtime_date,
-                "status": "Ingested",
-                "status_color": "gray",
-                "doc_type": item["doc_type"] or "STATEMENT",
-                "size": file_size,
-                "error": None,
-            })
-            continue
-
-        ctx = IngestContext(
-            file_path=p,
-            rel_path=rel_path,
-            sha256=sha256,
-            pages=pages_map.get(p) if p.suffix.lower() == ".pdf" else None,
-            cfg=cfg,
+        sdir_resolved = sdir.resolve()
+        all_files = sorted(
+            p for p in sdir.rglob("*")
+            if not p.is_symlink()
+            and p.is_file()
+            and p.resolve().is_relative_to(sdir_resolved)
+            and not p.name.startswith(".")
         )
-        passed, plugin, stmt, err = registry.dry_run_file(ctx)
 
-        if passed and stmt is not None:
-            stmt_date = str(stmt.as_of_date or stmt.period_start or mtime_date)
-            files_out.append({
-                "filename": rel_path,
-                "name": p.name,
+        investors = cfg.get("investors") or []
+        configured_ssn_files = set()
+        for inv in investors:
+            ssn_cfg = inv.get("ssn") or {}
+            for k in ("statement_file", "external_file"):
+                val = str(ssn_cfg.get(k) or "").strip()
+                if val:
+                    configured_ssn_files.add(val)
+                    configured_ssn_files.add(Path(val).name)
+            if ssn_cfg.get("annual_earnings"):
+                configured_ssn_files.add("social-security-statement.xml")
+
+        # Pass 1: classify files by content hash / path / configured SSA filename BEFORE extracting PDFs
+        pre_entries: list[dict[str, Any]] = []
+        unprocessed_pdfs: list[Path] = []
+        for p in all_files:
+            rel_path = str(p.relative_to(sdir))
+            sha256 = compute_sha256(p)
+            st = p.stat()
+            file_size = st.st_size
+            mtime_date = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d")
+            rec = known_by_hash.get(sha256) or known_by_path.get(str(p.resolve()))
+
+            is_processed = False
+            date_str = None
+            doc_type = None
+            if rec is not None:
+                is_processed = True
+                date_str = rec.get("statement_as_of_date") or rec.get("period_start") or mtime_date
+                doc_type = rec.get("doc_type")
+            elif p.name in configured_ssn_files or rel_path in configured_ssn_files:
+                is_processed = True
+                doc_type = "SSA_XML"
+                try:
+                    res_ssa = parse_ssa_xml_path(p, portfolio_id=pid)
+                    if res_ssa.get("ok") and res_ssa.get("max_year"):
+                        date_str = f"{res_ssa['max_year']}-12-31"
+                except Exception:
+                    pass
+                date_str = date_str or mtime_date
+
+            if not is_processed and p.suffix.lower() == ".pdf":
+                unprocessed_pdfs.append(p)
+            pre_entries.append({
+                "path": p,
                 "rel_path": rel_path,
-                "date": stmt_date,
-                "status": "Ready to Ingest",
-                "status_color": "green",
-                "doc_type": stmt.doc_type,
-                "plugin_id": plugin.plugin_id if plugin else None,
+                "sha256": sha256,
                 "size": file_size,
-                "error": None,
-            })
-        elif plugin is not None:
-            files_out.append({
-                "filename": rel_path,
-                "name": p.name,
-                "rel_path": rel_path,
-                "date": mtime_date,
-                "status": "Parse Error",
-                "status_color": "orange",
-                "doc_type": "PARSE_ERROR",
-                "plugin_id": plugin.plugin_id,
-                "size": file_size,
-                "error": err or f"Parser '{plugin.plugin_id}' failed to parse statement",
-            })
-        else:
-            files_out.append({
-                "filename": rel_path,
-                "name": p.name,
-                "rel_path": rel_path,
-                "date": mtime_date,
-                "status": "Unsupported",
-                "status_color": "red",
-                "doc_type": "UNSUPPORTED",
-                "plugin_id": None,
-                "size": file_size,
-                "error": err or "No registered parser recognized this file format",
+                "mtime_date": mtime_date,
+                "is_processed": is_processed,
+                "date_str": date_str,
+                "doc_type": doc_type,
             })
 
-    counts = {
-        "ingested": sum(1 for f in files_out if f["status"] == "Ingested"),
-        "ready": sum(1 for f in files_out if f["status"] == "Ready to Ingest"),
-        "unsupported": sum(1 for f in files_out if f["status"] == "Unsupported"),
-        "parse_error": sum(1 for f in files_out if f["status"] == "Parse Error"),
-        "total": len(files_out),
-    }
+        pages_map = extract_pdf_pages_batch(unprocessed_pdfs) if unprocessed_pdfs else {}
 
-    res = {
-        "ok": True,
-        "portfolio_id": orig_pid if demo_cfg is not None else pid,
-        "statements_dir": str(sdir),
-        "files": files_out,
-        "counts": counts,
-        "has_ready": counts["ready"] > 0,
-    }
-    if demo_cfg is not None:
-        proj = DemoTranslator(demo_cfg)
-        res = proj.project_obj(res)
-        # Keep non-monetary integer statement counts exact ("total" is in DemoTranslator _USD_KEYS).
-        res["counts"] = dict(counts)
-        res["portfolio_id"] = orig_pid
-        res["statements_dir"] = f"Portfolios/{orig_pid}/Statements"
-    return res
+        files_out = []
+        for item in pre_entries:
+            p = item["path"]
+            rel_path = item["rel_path"]
+            sha256 = item["sha256"]
+            file_size = item["size"]
+            mtime_date = item["mtime_date"]
+
+            if item["is_processed"]:
+                files_out.append({
+                    "filename": rel_path,
+                    "name": p.name,
+                    "rel_path": rel_path,
+                    "sha256": sha256,
+                    "date": item["date_str"] or mtime_date,
+                    "status": "Ingested",
+                    "status_color": "gray",
+                    "doc_type": item["doc_type"] or "STATEMENT",
+                    "size": file_size,
+                    "error": None,
+                    "diagnostics": [],
+                    "needs_triage": False,
+                })
+                continue
+
+            ctx = IngestContext(
+                file_path=p,
+                rel_path=rel_path,
+                sha256=sha256,
+                pages=pages_map.get(p) if p.suffix.lower() == ".pdf" else None,
+                cfg=cfg,
+            )
+            passed, plugin, stmt, err = registry.dry_run_file(ctx, db=db_conn)
+            plugin_id = plugin.plugin_id if plugin else None
+            flag_diags = [d for d in ctx.diagnostics if d.severity in ("ERROR", "FLAG")]
+            diag_for_sig = flag_diags or ([IngestDiagnostic("ERROR", "DRY_RUN_FAIL", err or "Unknown failure")] if not passed else [])
+            diag_sig = compute_diagnostic_signature(plugin_id, diag_for_sig) if diag_for_sig else ""
+            triage_rec = triage_cache.get((sha256, str(plugin_id or ""), diag_sig)) if diag_sig else None
+            diag_dicts = serialize_diagnostics(flag_diags)
+            is_analyzing = bool(active_job is not None and (running_sha == sha256 or (triage_rec is None and (not passed or flag_diags))))
+
+            if passed and stmt is not None:
+                stmt_date = str(stmt.as_of_date or stmt.period_start or mtime_date)
+                if not flag_diags:
+                    files_out.append({
+                        "filename": rel_path,
+                        "name": p.name,
+                        "rel_path": rel_path,
+                        "sha256": sha256,
+                        "date": stmt_date,
+                        "status": "Ready to Ingest",
+                        "status_color": "green",
+                        "doc_type": stmt.doc_type,
+                        "plugin_id": plugin_id,
+                        "position_count": len(stmt.positions),
+                        "reported_total": stmt.reported_total,
+                        "size": file_size,
+                        "error": None,
+                        "diagnostics": [],
+                        "needs_triage": False,
+                    })
+                elif triage_rec and triage_rec.get("verdict") in ("CLEARED", "UPGRADED"):
+                    files_out.append({
+                        "filename": rel_path,
+                        "name": p.name,
+                        "rel_path": rel_path,
+                        "sha256": sha256,
+                        "date": stmt_date,
+                        "status": "Ready to Ingest",
+                        "status_color": "green",
+                        "doc_type": stmt.doc_type,
+                        "plugin_id": plugin_id,
+                        "position_count": len(stmt.positions),
+                        "reported_total": stmt.reported_total,
+                        "size": file_size,
+                        "error": None,
+                        "diagnostics": diag_dicts,
+                        "ai_triage_verdict": triage_rec.get("verdict"),
+                        "ai_triage_note": triage_rec.get("summary"),
+                        "needs_triage": False,
+                    })
+                elif is_analyzing:
+                    files_out.append({
+                        "filename": rel_path,
+                        "name": p.name,
+                        "rel_path": rel_path,
+                        "sha256": sha256,
+                        "date": stmt_date,
+                        "status": "AI Analyzing…",
+                        "status_color": "blue",
+                        "doc_type": stmt.doc_type,
+                        "plugin_id": plugin_id,
+                        "size": file_size,
+                        "error": None,
+                        "diagnostics": diag_dicts,
+                        "needs_triage": False,
+                    })
+                else:
+                    ai_prompt = (triage_rec or {}).get("prompt_md") or build_fallback_ai_chat_prompt(
+                        rel_path=rel_path,
+                        plugin_id=plugin_id,
+                        error_msg=None,
+                        diagnostics=diag_dicts,
+                        redactor=redactor,
+                        pages=ctx.pages,
+                        full_text=ctx.full_text,
+                    )
+                    files_out.append({
+                        "filename": rel_path,
+                        "name": p.name,
+                        "rel_path": rel_path,
+                        "sha256": sha256,
+                        "date": stmt_date,
+                        "status": "AI Chat",
+                        "status_color": "purple",
+                        "doc_type": stmt.doc_type,
+                        "plugin_id": plugin_id,
+                        "position_count": len(stmt.positions),
+                        "reported_total": stmt.reported_total,
+                        "size": file_size,
+                        "error": (triage_rec or {}).get("summary") or flag_diags[0].message,
+                        "diagnostics": diag_dicts,
+                        "ai_triage_verdict": (triage_rec or {}).get("verdict"),
+                        "ai_triage_note": (triage_rec or {}).get("summary") or flag_diags[0].message,
+                        "ai_prompt": ai_prompt,
+                        "needs_triage": triage_rec is None,
+                    })
+            elif is_analyzing:
+                files_out.append({
+                    "filename": rel_path,
+                    "name": p.name,
+                    "rel_path": rel_path,
+                    "sha256": sha256,
+                    "date": mtime_date,
+                    "status": "AI Analyzing…",
+                    "status_color": "blue",
+                    "doc_type": "ANALYZING",
+                    "plugin_id": plugin_id,
+                    "size": file_size,
+                    "error": err,
+                    "diagnostics": diag_dicts,
+                    "needs_triage": False,
+                })
+            elif triage_rec and triage_rec.get("verdict") == "AI_CHAT":
+                ai_prompt = triage_rec.get("prompt_md") or build_fallback_ai_chat_prompt(
+                    rel_path=rel_path,
+                    plugin_id=plugin_id,
+                    error_msg=err,
+                    diagnostics=diag_dicts,
+                    redactor=redactor,
+                    pages=ctx.pages,
+                    full_text=ctx.full_text,
+                )
+                files_out.append({
+                    "filename": rel_path,
+                    "name": p.name,
+                    "rel_path": rel_path,
+                    "sha256": sha256,
+                    "date": mtime_date,
+                    "status": "AI Chat",
+                    "status_color": "purple",
+                    "doc_type": "AI_CHAT",
+                    "plugin_id": plugin_id,
+                    "size": file_size,
+                    "error": triage_rec.get("summary") or err,
+                    "diagnostics": diag_dicts,
+                    "ai_triage_verdict": "AI_CHAT",
+                    "ai_triage_note": triage_rec.get("summary"),
+                    "ai_prompt": ai_prompt,
+                    "needs_triage": False,
+                })
+            elif plugin is not None:
+                ai_prompt = build_fallback_ai_chat_prompt(
+                    rel_path=rel_path,
+                    plugin_id=plugin_id,
+                    error_msg=err,
+                    diagnostics=diag_dicts,
+                    redactor=redactor,
+                    pages=ctx.pages,
+                    full_text=ctx.full_text,
+                )
+                files_out.append({
+                    "filename": rel_path,
+                    "name": p.name,
+                    "rel_path": rel_path,
+                    "sha256": sha256,
+                    "date": mtime_date,
+                    "status": "Parse Error",
+                    "status_color": "orange",
+                    "doc_type": "PARSE_ERROR",
+                    "plugin_id": plugin_id,
+                    "size": file_size,
+                    "error": err or f"Parser '{plugin_id}' failed to parse statement",
+                    "diagnostics": diag_dicts,
+                    "ai_prompt": ai_prompt,
+                    "needs_triage": True,
+                })
+            else:
+                ai_prompt = build_fallback_ai_chat_prompt(
+                    rel_path=rel_path,
+                    plugin_id=None,
+                    error_msg=err,
+                    diagnostics=diag_dicts,
+                    redactor=redactor,
+                    pages=ctx.pages,
+                    full_text=ctx.full_text,
+                )
+                files_out.append({
+                    "filename": rel_path,
+                    "name": p.name,
+                    "rel_path": rel_path,
+                    "sha256": sha256,
+                    "date": mtime_date,
+                    "status": "Unsupported",
+                    "status_color": "red",
+                    "doc_type": "UNSUPPORTED",
+                    "plugin_id": None,
+                    "size": file_size,
+                    "error": err or "No registered parser recognized this file format",
+                    "diagnostics": diag_dicts,
+                    "ai_prompt": ai_prompt,
+                    "needs_triage": True,
+                })
+
+        counts = {
+            "ingested": sum(1 for f in files_out if f["status"] == "Ingested"),
+            "ready": sum(1 for f in files_out if f["status"] == "Ready to Ingest"),
+            "unsupported": sum(1 for f in files_out if f["status"] == "Unsupported"),
+            "parse_error": sum(1 for f in files_out if f["status"] == "Parse Error"),
+            "ai_analyzing": sum(1 for f in files_out if f["status"] == "AI Analyzing…"),
+            "ai_chat": sum(1 for f in files_out if f["status"] == "AI Chat"),
+            "total": len(files_out),
+        }
+
+        needs_triage_count = sum(1 for f in files_out if f.get("needs_triage"))
+        can_auto = bool(demo_cfg is None and has_available_triage_llm(pid))
+
+        res = {
+            "ok": True,
+            "portfolio_id": orig_pid if demo_cfg is not None else pid,
+            "statements_dir": str(sdir),
+            "files": files_out,
+            "counts": counts,
+            "has_ready": counts["ready"] > 0,
+            "needs_triage_count": needs_triage_count,
+            "can_auto_triage": can_auto,
+            "active_triage_job": active_job,
+        }
+        if demo_cfg is not None:
+            proj = DemoTranslator(demo_cfg)
+            res = proj.project_obj(res)
+            # Keep non-monetary integer statement counts exact ("total" is in DemoTranslator _USD_KEYS).
+            res["counts"] = dict(counts)
+            res["portfolio_id"] = orig_pid
+            res["statements_dir"] = f"Portfolios/{orig_pid}/Statements"
+            res["can_auto_triage"] = False
+            res["needs_triage_count"] = needs_triage_count
+        return res
+    finally:
+        if db_conn is not None:
+            db_conn.close()
 
 
 def handle_generate_badge(body: dict[str, Any]) -> dict[str, Any]:
@@ -4732,6 +5017,14 @@ class SavesRequestHandler(BaseHTTPRequestHandler):
             res = handle_list_statements(portfolio_id=pid)
             self._send_json(200 if res.get("ok") else 400, res)
             return
+        if parsed.path == "/api/portfolio/statements/triage/status":
+            pid = (qs.get("portfolio_id") or [None])[0]
+            job_id = (qs.get("job_id") or [None])[0]
+            st = get_statement_triage_status(portfolio_id=pid, job_id=job_id)
+            if demo_cfg is not None:
+                st = DemoTranslator(demo_cfg).project_obj(st)
+            self._send_json(200, st)
+            return
         if parsed.path == "/api/advisor/status":
             job_id = (qs.get("job_id") or [None])[0]
             st = llm_tools.get_advisor_job_status(job_id=job_id)
@@ -5255,6 +5548,15 @@ class SavesRequestHandler(BaseHTTPRequestHandler):
                 base_save=body.get("base_save") or body.get("base_save_name"),
                 use_ref_rates=bool(body.get("use_ref_rates", body.get("use_reference_rates", False))),
                 overrides=overrides or None,
+            )
+            self._send_json(200 if res.get("ok") else 400, res)
+            return
+        if parsed.path == "/api/portfolio/statements/triage":
+            res = start_statement_triage_job(
+                portfolio_id=body.get("portfolio_id"),
+                target_sha256s=body.get("sha256s") if isinstance(body.get("sha256s"), list) else None,
+                model_id=body.get("model"),
+                allow_tier2_upgrade=bool(body.get("allow_tier2_upgrade", True)),
             )
             self._send_json(200 if res.get("ok") else 400, res)
             return

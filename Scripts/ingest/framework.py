@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from db.database import PortfolioDB
+from ingest.audit import audit_statement_parse
 from ingest.errors import IngestDiagnostic, StatementChecksumError, StatementDetectError
 from ingest.models import ParsedStatement
 
@@ -51,6 +52,7 @@ class IngestContext:
         *,
         plugin_id: str | None = None,
         page_number: int | None = None,
+        excerpt: str | None = None,
     ) -> None:
         self.diagnostics.append(
             IngestDiagnostic(
@@ -60,6 +62,7 @@ class IngestContext:
                 plugin_id=plugin_id,
                 file_path=self.rel_path or str(self.file_path),
                 page_number=page_number,
+                excerpt=excerpt,
             )
         )
 
@@ -152,11 +155,12 @@ class StatementPlugin(ABC):
         """Optional hook run after batch statement ingestion to reconcile cross-statement state."""
         return None
 
-    def dry_run(self, ctx: IngestContext) -> tuple[bool, ParsedStatement | None, str | None]:
+    def dry_run(self, ctx: IngestContext, *, db: PortfolioDB | None = None) -> tuple[bool, ParsedStatement | None, str | None]:
         """
-        Executes a dry-run detection and parse of ctx.file_path without altering DB or state.
+        Executes a dry-run detection, parse, strict checksum verification, and pessimistic
+        semantic audit of `ctx.file_path` without altering DB or state.
         Emits a pass/fail signal:
-          - Returns (True, parsed_stmt, None) on pass.
+          - Returns (True, parsed_stmt, None) on pass (inspect `ctx.diagnostics` for FLAG warnings).
           - Returns (False, None, error_message) on fail.
         """
         try:
@@ -166,6 +170,8 @@ class StatementPlugin(ABC):
             stmt = self.parse(ctx)
             if stmt is None:
                 return False, None, f"Plugin '{self.plugin_id}' parse returned None"
+            self.verify_checksum(stmt, ctx, strict=True)
+            audit_statement_parse(ctx, stmt, plugin_id=self.plugin_id, db=db)
             return True, stmt, None
         except Exception as exc:
             return False, None, f"Plugin '{self.plugin_id}' parse error: {exc}"
@@ -222,7 +228,12 @@ class PluginRegistry:
         stmt = plugin.parse(ctx)
         return stmt, plugin
 
-    def dry_run_file(self, ctx: IngestContext) -> tuple[bool, StatementPlugin | None, ParsedStatement | None, str | None]:
+    def dry_run_file(
+        self,
+        ctx: IngestContext,
+        *,
+        db: PortfolioDB | None = None,
+    ) -> tuple[bool, StatementPlugin | None, ParsedStatement | None, str | None]:
         """
         Attempts detection across registered plugins and executes dry_run() with the best match.
         Emits pass/fail signal:
@@ -232,5 +243,5 @@ class PluginRegistry:
         plugin, score = self.detect_plugin(ctx)
         if plugin is None or score <= 0.0:
             return False, None, None, f"No registered parser recognized this statement format: {ctx.rel_path or ctx.file_path.name}"
-        passed, stmt, err = plugin.dry_run(ctx)
+        passed, stmt, err = plugin.dry_run(ctx, db=db)
         return passed, plugin, stmt, err

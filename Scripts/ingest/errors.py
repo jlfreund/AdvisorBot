@@ -9,12 +9,13 @@ from pathlib import Path
 
 @dataclass
 class IngestDiagnostic:
-    severity: str  # 'ERROR' | 'WARNING' | 'INFO'
+    severity: str  # 'ERROR' | 'FLAG' | 'WARNING' | 'INFO'
     code: str
     message: str
     plugin_id: str | None = None
     file_path: str | None = None
     page_number: int | None = None
+    excerpt: str | None = None
 
 
 class IngestError(Exception):

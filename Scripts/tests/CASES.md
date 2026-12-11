@@ -2,7 +2,7 @@
 
 <!-- GENERATED FILE. Run `make fixtures` (or `python3 -m tests.catalog`) to refresh. -->
 
-**366 tests** across 9 tiers. 82 are tagged as security regressions, 0 are expected failures recording an open finding, and 103 are ported from the pre-fixture suite.
+**373 tests** across 9 tiers. 82 are tagged as security regressions, 0 are expected failures recording an open finding, and 103 are ported from the pre-fixture suite.
 
 Tagged findings: `DA2-01`, `DA2-04`, `DA2-13`, `DA3-01`, `DA3-03`, `DA3-04`, `DA3-05`, `DA3-06`, `DA4-03`, `DA4-07`, `DA4-08b`, `DA4-09`, `DA4-10`, `DA4-11`, `DA4-13`, `DP-01`, `DP-02`, `DP-03`, `DP-04`, `I4`, `LL-01`, `LL-03`, `LL-06`, `LL-08`, `LL-09`, `LL-13`, `LL-14`, `LL-22`, `LL-23`, `S1`, `SA-02`, `SA-03`, `SA-04`, `SA-05`, `SA-06`, `SA-09`, `SA-11`, `SA-13`, `SA-15`, `SA-18`, `SA-20`, `SA2-01`, `SA2-02`, `SA2-03`, `SA2-04`, `SA2-06`, `SA2-07`, `SA2-08`, `SA2-10`, `SA2-11`, `SA2-12`, `SA2-13`, `SA2-14`, `SA2-15`, `SA2-16`, `SA2-17`, `SA2-21`, `SA2-22`, `SA3-01`, `SA3-02`, `SA3-05`, `SA3-06`, `SA3-08`, `SA4-01`, `SA4-03`, `SA4-04`, `SA4-05`, `SA5-01`, `SA5-02`, `SA5-03`, `SA5-04`, `SA5-05`, `SA5-06`, `SA5-07`, `SA5-08`, `SA5-09`, `SA5-10`.
 
@@ -10,7 +10,7 @@ Tagged findings: `DA2-01`, `DA2-04`, `DA2-13`, `DA3-01`, `DA3-03`, `DA3-04`, `DA
 | --- | --- |
 | `unit` | 18 |
 | `parsers` | 28 |
-| `pipeline` | 55 |
+| `pipeline` | 62 |
 | `engine` | 79 |
 | `parity` | 10 |
 | `render` | 18 |
@@ -175,6 +175,18 @@ Tagged findings: `DA2-01`, `DA2-04`, `DA2-13`, `DA3-01`, `DA3-03`, `DA3-04`, `DA
 | `test_payload__simulator_buckets__match_the_committed_snapshot` | `p1_index_saver` | _payload_ | Per-bucket values, wrappers and rule titles agree with the recorded snapshot. |
 | `test_payload__spec_invariants__hold` | `p1_index_saver` | _payload_ | The invariants the fixture's spec declares are true of the built payload. |
 | `test_cash_sweep__is_a_single_merged_bucket_with_its_configured_rate` | `p1_index_saver` | _cash_interest_ | Cash across accounts rolls into one simulator bucket carrying the configured APY. |
+
+### `pipeline/test_pessimistic_audit_and_triage.py`
+
+| Case | Portfolio | Covers | Summary |
+| --- | --- | --- | --- |
+| `test_dry_run__enforces_strict_checksum_for_any_plugin` | — | _ingest_ | Any plugin returning a mismatched reported_total fails dry_run even without self-checks. |
+| `test_pessimistic_audit__flags_unhandled_section_suspicious_note_and_unconsumed_row` | — | _ingest_ | Zero-dollar unhandled sections, corporate action notes, and leftover rows emit FLAG diagnostics. |
+| `test_pessimistic_audit__flags_cost_basis_and_position_count_drop_from_db` | — | _ingest_ | Historical DB continuity check flags sudden loss of cost_basis or sharp position drop. |
+| `test_ms_unvested_gsu__rejects_missing_report_date_and_share_total_mismatch` | — | _ingest_ | Unvested equity parser fails loudly on missing report date or share-count total mismatch. |
+| `test_statement_redactor__masks_unregistered_pii_and_scales_mode_c_tables` | — | _privacy_shield_ | StatementRedactor masks unregistered PII patterns and scales bare table numbers in Mode C. |
+| `test_triage_engine__tier1_clear_tier2_regression_gate_and_tier3_escalation` | — | _ingest_ | 3-tier triage clears benign flags (Tier 1), gates plugin upgrades (Tier 2), and escalates to AI Chat (Tier 3). |
+| `test_triage_engine__tier1_clearance_and_demo_mode_blocking` | — | _ingest_ | Tier 1 clears benign FLAG diagnostics into Ready to Ingest; Demo Mode blocks AI triage. |
 
 ### `pipeline/test_plan_tax_source_rollup.py`
 

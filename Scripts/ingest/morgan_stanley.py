@@ -216,10 +216,13 @@ def parse_ms_unvested_gsu(pages: list[str], cfg: dict[str, Any]) -> ParsedStatem
     full_txt = "\n".join(pages)
 
     run_m = re.search(r"report run on (\d{2}-[A-Za-z]{3}-\d{4})", full_txt)
-    report_date = _parse_dd_mon_yyyy(run_m.group(1)) if run_m else datetime.now().strftime("%Y-%m-%d")
+    if not run_m:
+        raise ValueError("Missing 'report run on DD-Mon-YYYY' date in Restricted Shares Vesting PDF.")
+    report_date = _parse_dd_mon_yyyy(run_m.group(1))
 
     # Map each grant ID on page to its grant date column when two DD-Mon-YYYY columns are present
     known_grant_dates: dict[str, str] = {}
+    grant_date_ambiguous = False
     for page_txt in pages:
         g_ids = [m.group(2) for m in re.finditer(r"\b(RSU|GSU|PSU)\s+([A-Za-z0-9-]+)", page_txt)]
         all_dates = re.findall(r"\b(\d{2}-[A-Za-z]{3}-\d{4})\b", page_txt)
@@ -229,6 +232,8 @@ def parse_ms_unvested_gsu(pages: list[str], cfg: dict[str, Any]) -> ParsedStatem
             grant_col = all_dates[len(g_ids) :]
             for gid, gdt in zip(g_ids, grant_col):
                 known_grant_dates[gid] = _parse_dd_mon_yyyy(gdt)
+        elif g_ids and len(all_dates) != len(g_ids):
+            grant_date_ambiguous = True
 
     hdr_comp_m = re.search(r"(?m)^([A-Za-z0-9 .,&'\-]+?)\s+Restricted Shares Vesting\b", full_txt)
     issuer_hint = hdr_comp_m.group(1).strip() if hdr_comp_m else ""
@@ -267,6 +272,17 @@ def parse_ms_unvested_gsu(pages: list[str], cfg: dict[str, Any]) -> ParsedStatem
 
     if not tranches:
         raise ValueError("No equity award vesting rows found in Restricted Shares Vesting PDF.")
+
+    tot_m = re.search(r"(?mi)^Total\s+([\d,]+\.\d+)\s+([\d,]+\.\d+)\b", full_txt)
+    if tot_m:
+        rep_tot_qty = float(tot_m.group(1).replace(",", ""))
+        parsed_tot_qty = round(sum(t.total_qty for t in tranches), 6)
+        if abs(parsed_tot_qty - rep_tot_qty) > 0.05:
+            raise ValueError(
+                f"Unvested share total mismatch: parsed {parsed_tot_qty:,.4f} vs reported Total {rep_tot_qty:,.4f}"
+            )
+    if grant_date_ambiguous:
+        raise ValueError("Ambiguous grant-date column alignment in Restricted Shares Vesting PDF.")
 
     return ParsedStatement(
         doc_type="MS_UNVESTED_GSU",
