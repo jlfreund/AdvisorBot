@@ -733,7 +733,11 @@ await page.evaluate(async () => {
       throw new Error(`Incomplete collapsible header anatomy in #${id}`);
     }
     const pillTxt = pill.textContent.trim();
-    if (!['Incomplete', 'Needs Review', '✓ Completed'].includes(pillTxt)) {
+    if (id === 'proj-statements-section') {
+      if (!/^(Scanning…|No Statements|✓ All Ingested|\d+ Unsupported|\d+ Parse Errors?|Ingest \d+ New Statements?)$/.test(pillTxt)) {
+        throw new Error(`Unexpected statements status capsule text in #${id}: "${pillTxt}"`);
+      }
+    } else if (!['Incomplete', 'Needs Review', '✓ Completed'].includes(pillTxt)) {
       throw new Error(`Unexpected status capsule text in #${id}: "${pillTxt}"`);
     }
     const summaryTxt = summary.textContent.trim();

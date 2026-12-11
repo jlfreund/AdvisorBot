@@ -4689,14 +4689,14 @@
       _projSectionAutoInitialized.clear();
     }
 
-    function _statusCapsuleSpec(status) {
+    function _statusCapsuleSpec(status, labelOverride = null) {
       if (status === "incomplete") {
-        return { label: "Incomplete", pillCls: "pill pill-rose mono proj-collapse-status-pill has-tip", rowCls: "status-incomplete" };
+        return { label: labelOverride || "Incomplete", pillCls: "pill pill-rose mono proj-collapse-status-pill has-tip", rowCls: "status-incomplete" };
       }
       if (status === "needs_review") {
-        return { label: "Needs Review", pillCls: "pill pill-amber mono proj-collapse-status-pill has-tip", rowCls: "status-needs-review" };
+        return { label: labelOverride || "Needs Review", pillCls: "pill pill-amber mono proj-collapse-status-pill has-tip", rowCls: "status-needs-review" };
       }
-      return { label: "\u2713 Completed", pillCls: "pill pill-green mono proj-collapse-status-pill has-tip", rowCls: "status-completed" };
+      return { label: labelOverride || "\u2713 Completed", pillCls: "pill pill-green mono proj-collapse-status-pill has-tip", rowCls: "status-completed" };
     }
 
     function _resolveProjRowExpanded(fullKey, status, deferAutoInit = false) {
@@ -4713,9 +4713,9 @@
       return autoExpand;
     }
 
-    function _applyProjRowDOM(rowEl, summaryEl, pillEl, fullKey, status, summaryText, tipHtml, forceReset = false, deferAutoInit = false) {
+    function _applyProjRowDOM(rowEl, summaryEl, pillEl, fullKey, status, summaryText, tipHtml, forceReset = false, deferAutoInit = false, labelOverride = null) {
       if (!rowEl) return;
-      const spec = _statusCapsuleSpec(status);
+      const spec = _statusCapsuleSpec(status, labelOverride);
       rowEl.classList.remove("status-incomplete", "status-needs-review", "status-completed");
       rowEl.classList.add(spec.rowCls);
       if (summaryEl) summaryEl.textContent = summaryText || "";
@@ -4859,27 +4859,42 @@
       // 5. Financial Statements
       const stLoaded = Boolean(_lastStatementsState && _lastStatementsState.pid === pid && _lastStatementsState.loaded);
       let stmtStatus = "needs_review";
+      let stmtPillLabel = "Scanning\u2026";
       let stmtSummary = "Scanning statements\u2026";
       let stmtTip = "Scanning Statements/ directory for financial statements.";
       if (stLoaded) {
-        const c = _lastStatementsState.counts || { processed: 0, available: 0, unknown: 0, total: 0 };
-        const nProc = Number(c.processed) || 0;
-        const nAvail = Number(c.available) || 0;
-        const nUnk = Number(c.unknown) || 0;
-        const nTotal = Math.max(Number(c.total) || 0, nProc + nAvail + nUnk);
+        const c = _lastStatementsState.counts || { ingested: 0, ready: 0, unsupported: 0, parse_error: 0, total: 0 };
+        const nIng = Number(c.ingested) || 0;
+        const nReady = Number(c.ready) || 0;
+        const nUnsup = Number(c.unsupported) || 0;
+        const nErr = Number(c.parse_error) || 0;
+        const nTotal = Math.max(Number(c.total) || 0, nIng + nReady + nUnsup + nErr);
+        const errParts = [];
+        if (nUnsup > 0) errParts.push(`${nUnsup} Unsupported`);
+        if (nErr > 0) errParts.push(`${nErr} Parse Error${nErr === 1 ? "" : "s"}`);
         if (nTotal === 0) {
           stmtStatus = "needs_review";
-          stmtSummary = "0 files in Statements/ \u2014 drop PDF/XLSX/CSV files to ingest";
-          stmtTip = "No statement files found yet in Statements/. Drop statements in and run Portfolio Refresh.";
-        } else if (nAvail > 0 || nUnk > 0) {
+          stmtPillLabel = "No Statements";
+          stmtSummary = "0 files in Statements/ \u2014 drop PDF/XLSX/JSON files to ingest";
+          stmtTip = "No statement files found yet in Statements/. Drop statements in and click Ingest New Statements.";
+        } else if (nReady > 0) {
           stmtStatus = "needs_review";
-          stmtSummary = `${nProc} Processed \u2022 ${nAvail} Available \u2022 ${nUnk} Unknown`;
-          stmtTip = nAvail > 0
-            ? `${nAvail} statement(s) validated and ready \u2014 click Portfolio Refresh to ingest.`
-            : `${nUnk} file(s) were not recognized by any statement parser.`;
+          stmtPillLabel = `Ingest ${nReady} New Statement${nReady === 1 ? "" : "s"}`;
+          stmtSummary = [`${nIng} Ingested`, `${nReady} Ready to Ingest`, ...errParts].join(" \u2022 ");
+          stmtTip = `${nReady} statement${nReady === 1 ? "" : "s"} validated and ready \u2014 click Ingest New Statements to import.`;
+        } else if (nErr > 0 || nUnsup > 0) {
+          stmtStatus = "incomplete";
+          stmtPillLabel = nErr > 0
+            ? `${nErr} Parse Error${nErr === 1 ? "" : "s"}`
+            : `${nUnsup} Unsupported`;
+          stmtSummary = [`${nIng} Ingested`, "0 Ready", ...errParts].join(" \u2022 ");
+          stmtTip = nErr > 0
+            ? `${nErr} file${nErr === 1 ? "" : "s"} matched a parser but failed during dry-run validation.`
+            : `${nUnsup} file${nUnsup === 1 ? "" : "s"} did not match any registered statement parser.`;
         } else {
           stmtStatus = "completed";
-          stmtSummary = `${nProc} Processed \u2022 All statements ingested`;
+          stmtPillLabel = "\u2713 All Ingested";
+          stmtSummary = `${nIng} Ingested \u2022 All statements up to date`;
           stmtTip = "All statement files in Statements/ have been ingested into your portfolio.";
         }
       }
@@ -4892,7 +4907,8 @@
         stmtSummary,
         stmtTip,
         forceReset,
-        !stLoaded
+        !stLoaded,
+        stmtPillLabel
       );
     }
 
@@ -5347,7 +5363,7 @@
       _selectedPortfolioId = pid;
       _editingPortfolioId = pid;
       if (switchedPortfolio) {
-        _lastStatementsState = { pid: null, loaded: false, processed: 0, available: 0, unknown: 0, total: 0 };
+        _lastStatementsState = { pid: null, loaded: false, counts: { ingested: 0, ready: 0, unsupported: 0, parse_error: 0, total: 0 } };
       }
       if (_loadedDraftPortfolioId !== pid) {
         await _loadPortfolioDraftIntoEditor(pid);
@@ -6819,14 +6835,16 @@
 
         const files = Array.isArray(data.files) ? data.files : [];
         const rawCounts = data.counts || {};
-        const nProc = rawCounts.processed != null ? Number(rawCounts.processed) : files.filter(f => f && f.status === "Processed").length;
-        const nAvail = rawCounts.available != null ? Number(rawCounts.available) : files.filter(f => f && f.status === "Available").length;
-        const nUnk = rawCounts.unknown != null ? Number(rawCounts.unknown) : files.filter(f => f && f.status === "Unknown").length;
+        const nIng = rawCounts.ingested != null ? Number(rawCounts.ingested) : files.filter(f => f && f.status === "Ingested").length;
+        const nReady = rawCounts.ready != null ? Number(rawCounts.ready) : files.filter(f => f && f.status === "Ready to Ingest").length;
+        const nUnsup = rawCounts.unsupported != null ? Number(rawCounts.unsupported) : files.filter(f => f && f.status === "Unsupported").length;
+        const nErr = rawCounts.parse_error != null ? Number(rawCounts.parse_error) : files.filter(f => f && f.status === "Parse Error").length;
         const counts = {
-          processed: nProc,
-          available: nAvail,
-          unknown: nUnk,
-          total: Math.max(Number(rawCounts.total) || 0, nProc + nAvail + nUnk, files.length),
+          ingested: nIng,
+          ready: nReady,
+          unsupported: nUnsup,
+          parse_error: nErr,
+          total: Math.max(Number(rawCounts.total) || 0, nIng + nReady + nUnsup + nErr, files.length),
         };
         _lastStatementsState = { pid: activeEditingPid || targetPid, loaded: true, counts };
         syncPortfolioCollapsibleHeaders(false);
@@ -6836,26 +6854,30 @@
         }
         if (summaryEl) {
           summaryEl.innerHTML = `
-            <span style="color:#94a3b8;">${counts.processed} Processed</span> &bull; 
-            <span style="color:${counts.available > 0 ? '#34d399' : '#64748b'};font-weight:${counts.available > 0 ? '700' : '400'};">${counts.available} Available</span> &bull; 
-            <span style="color:${counts.unknown > 0 ? '#f87171' : '#64748b'};">${counts.unknown} Unknown</span>
+            <span style="color:#94a3b8;">${counts.ingested} Ingested</span> &bull; 
+            <span style="color:${counts.ready > 0 ? '#34d399' : '#64748b'};font-weight:${counts.ready > 0 ? '700' : '400'};">${counts.ready} Ready to Ingest</span> &bull; 
+            <span style="color:${counts.unsupported > 0 ? '#f87171' : '#64748b'};">${counts.unsupported} Unsupported</span> &bull; 
+            <span style="color:${counts.parse_error > 0 ? '#fb923c' : '#64748b'};">${counts.parse_error} Parse Error${counts.parse_error === 1 ? "" : "s"}</span>
           `;
         }
 
-        // Manage Portfolio Refresh button state (unghosted when Available statements exist)
+        // Manage Ingest New Statements button state (enabled when Ready to Ingest statements exist)
+        const refreshLbl = document.getElementById("proj-portfolio-refresh-lbl");
         if (refreshBtn) {
-          if (counts.available > 0) {
+          if (counts.ready > 0) {
             refreshBtn.disabled = false;
             refreshBtn.style.opacity = "1";
             refreshBtn.style.cursor = "pointer";
-            refreshBtn.title = `Run ingest pipeline for the currently active portfolio (${counts.available} Available statement${counts.available === 1 ? "" : "s"})`;
+            refreshBtn.title = `Ingest ${counts.ready} validated statement${counts.ready === 1 ? "" : "s"} for the currently active portfolio`;
             refreshBtn.classList.remove("ghosted");
+            if (refreshLbl) refreshLbl.innerHTML = `&#9881; Ingest ${counts.ready} New Statement${counts.ready === 1 ? "" : "s"}`;
           } else {
             refreshBtn.disabled = true;
             refreshBtn.style.opacity = "0.45";
             refreshBtn.style.cursor = "not-allowed";
-            refreshBtn.title = "No available statements ready for ingestion";
+            refreshBtn.title = "No validated statements ready to ingest";
             refreshBtn.classList.add("ghosted");
+            if (refreshLbl) refreshLbl.innerHTML = `&#9881; Ingest New Statements`;
           }
         }
 
@@ -6873,12 +6895,14 @@
 
         tableBody.innerHTML = files.map((f, idx) => {
           let capsuleHtml = "";
-          if (f.status === "Processed") {
-            capsuleHtml = `<span class="pill mono" style="background:#334155;color:#cbd5e1;border:1px solid #475569;font-size:10.5px;padding:2px 8px;border-radius:12px;font-weight:600;display:inline-block;" title="Statement already ingested into your local portfolio store">Processed</span>`;
-          } else if (f.status === "Available") {
-            capsuleHtml = `<span class="pill mono" style="background:rgba(16,185,129,0.22);color:#34d399;border:1px solid rgba(16,185,129,0.55);font-size:10.5px;padding:2px 8px;border-radius:12px;font-weight:600;display:inline-block;" title="Parser validated statement format via dry run (ready to ingest)">Available</span>`;
+          if (f.status === "Ingested") {
+            capsuleHtml = `<span class="pill mono" style="background:#334155;color:#cbd5e1;border:1px solid #475569;font-size:10.5px;padding:2px 8px;border-radius:12px;font-weight:600;display:inline-block;" title="Already ingested into your local portfolio store">Ingested</span>`;
+          } else if (f.status === "Ready to Ingest") {
+            capsuleHtml = `<span class="pill mono" style="background:rgba(16,185,129,0.22);color:#34d399;border:1px solid rgba(16,185,129,0.55);font-size:10.5px;padding:2px 8px;border-radius:12px;font-weight:600;display:inline-block;" title="Validated via dry run \u2014 click Ingest New Statements to import">Ready to Ingest</span>`;
+          } else if (f.status === "Parse Error") {
+            capsuleHtml = `<span class="pill mono" style="background:rgba(249,115,22,0.20);color:#fb923c;border:1px solid rgba(249,115,22,0.50);font-size:10.5px;padding:2px 8px;border-radius:12px;font-weight:600;display:inline-block;" title="${escHtml(f.error || 'Matched a parser, but failed during dry-run validation')}">Parse Error</span>`;
           } else {
-            capsuleHtml = `<span class="pill mono" style="background:rgba(239,68,68,0.18);color:#f87171;border:1px solid rgba(239,68,68,0.45);font-size:10.5px;padding:2px 8px;border-radius:12px;font-weight:600;display:inline-block;" title="${escHtml(f.error || 'No registered parser recognized this statement format')}">Unknown</span>`;
+            capsuleHtml = `<span class="pill mono" style="background:rgba(239,68,68,0.18);color:#f87171;border:1px solid rgba(239,68,68,0.45);font-size:10.5px;padding:2px 8px;border-radius:12px;font-weight:600;display:inline-block;" title="${escHtml(f.error || 'No registered parser recognized this file format')}">Unsupported</span>`;
           }
 
           const rowBg = idx % 2 === 1 ? "background:rgba(15,23,42,0.4);" : "";
@@ -6947,15 +6971,20 @@
         });
         if (ok && data && data.ok) {
           if (msg) {
-            msg.textContent = "✓ Ingest pipeline completed successfully! Rescanning statements...";
+            msg.textContent = "✓ Statements ingested and dashboard rebuilt! Rescanning...";
             msg.style.color = "#34d399";
           }
           _projNeedsReloadOnClose = true;
           await fetchPortfolioStatements(_editingPortfolioId || (_portfoliosBundle && _portfoliosBundle.active_portfolio_id));
         } else {
           if (msg) {
-            msg.textContent = `❌ Refresh failed: ${(data && data.error) || 'Ingest error'}`;
+            msg.textContent = `❌ Ingest failed: ${(data && data.error) || 'Ingest error'}`;
             msg.style.color = "#fda4af";
+          }
+          if (lbl) lbl.innerHTML = `&#9881; Ingest New Statements`;
+          if (btn) {
+            btn.disabled = false;
+            btn.style.opacity = "1";
           }
         }
       } catch (err) {
@@ -6963,8 +6992,11 @@
           msg.textContent = `❌ Network error: ${err.message || err}`;
           msg.style.color = "#fda4af";
         }
-      } finally {
-        if (lbl) lbl.innerHTML = `&#9881; Portfolio Refresh`;
+        if (lbl) lbl.innerHTML = `&#9881; Ingest New Statements`;
+        if (btn) {
+          btn.disabled = false;
+          btn.style.opacity = "1";
+        }
       }
     }
 

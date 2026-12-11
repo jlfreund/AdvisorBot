@@ -3084,7 +3084,8 @@ def handle_save_project_settings(body: dict[str, Any]) -> dict[str, Any]:
 def handle_list_statements(portfolio_id: str | None = None) -> dict[str, Any]:
     """
     Scans Portfolios/<pid>/Statements/*, checks SQLite ingested_files, and runs parser dry runs
-    emitting pass/fail signals to classify files as 'Processed' (Gray), 'Available' (Green), or 'Unknown' (Red).
+    emitting pass/fail signals to classify files as 'Ingested' (Gray), 'Ready to Ingest' (Green),
+    'Unsupported' (Red), or 'Parse Error' (Orange).
     """
     from datetime import datetime
     from config import (
@@ -3122,8 +3123,14 @@ def handle_list_statements(portfolio_id: str | None = None) -> dict[str, Any]:
             "portfolio_id": pid,
             "statements_dir": str(sdir),
             "files": [],
-            "counts": {"processed": 0, "available": 0, "unknown": 0, "total": 0},
-            "has_available": False,
+            "counts": {
+                "ingested": 0,
+                "ready": 0,
+                "unsupported": 0,
+                "parse_error": 0,
+                "total": 0,
+            },
+            "has_ready": False,
         }
 
     db_path = get_default_db_path(pid)
@@ -3220,7 +3227,7 @@ def handle_list_statements(portfolio_id: str | None = None) -> dict[str, Any]:
                 "name": p.name,
                 "rel_path": rel_path,
                 "date": item["date_str"] or mtime_date,
-                "status": "Processed",
+                "status": "Ingested",
                 "status_color": "gray",
                 "doc_type": item["doc_type"] or "STATEMENT",
                 "size": file_size,
@@ -3244,12 +3251,25 @@ def handle_list_statements(portfolio_id: str | None = None) -> dict[str, Any]:
                 "name": p.name,
                 "rel_path": rel_path,
                 "date": stmt_date,
-                "status": "Available",
+                "status": "Ready to Ingest",
                 "status_color": "green",
                 "doc_type": stmt.doc_type,
                 "plugin_id": plugin.plugin_id if plugin else None,
                 "size": file_size,
                 "error": None,
+            })
+        elif plugin is not None:
+            files_out.append({
+                "filename": rel_path,
+                "name": p.name,
+                "rel_path": rel_path,
+                "date": mtime_date,
+                "status": "Parse Error",
+                "status_color": "orange",
+                "doc_type": "PARSE_ERROR",
+                "plugin_id": plugin.plugin_id,
+                "size": file_size,
+                "error": err or f"Parser '{plugin.plugin_id}' failed to parse statement",
             })
         else:
             files_out.append({
@@ -3257,18 +3277,19 @@ def handle_list_statements(portfolio_id: str | None = None) -> dict[str, Any]:
                 "name": p.name,
                 "rel_path": rel_path,
                 "date": mtime_date,
-                "status": "Unknown",
+                "status": "Unsupported",
                 "status_color": "red",
-                "doc_type": "UNKNOWN",
+                "doc_type": "UNSUPPORTED",
                 "plugin_id": None,
                 "size": file_size,
-                "error": err or "No registered parser recognized this statement format",
+                "error": err or "No registered parser recognized this file format",
             })
 
     counts = {
-        "processed": sum(1 for f in files_out if f["status"] == "Processed"),
-        "available": sum(1 for f in files_out if f["status"] == "Available"),
-        "unknown": sum(1 for f in files_out if f["status"] == "Unknown"),
+        "ingested": sum(1 for f in files_out if f["status"] == "Ingested"),
+        "ready": sum(1 for f in files_out if f["status"] == "Ready to Ingest"),
+        "unsupported": sum(1 for f in files_out if f["status"] == "Unsupported"),
+        "parse_error": sum(1 for f in files_out if f["status"] == "Parse Error"),
         "total": len(files_out),
     }
 
@@ -3278,7 +3299,7 @@ def handle_list_statements(portfolio_id: str | None = None) -> dict[str, Any]:
         "statements_dir": str(sdir),
         "files": files_out,
         "counts": counts,
-        "has_available": counts["available"] > 0,
+        "has_ready": counts["ready"] > 0,
     }
     if demo_cfg is not None:
         proj = DemoTranslator(demo_cfg)

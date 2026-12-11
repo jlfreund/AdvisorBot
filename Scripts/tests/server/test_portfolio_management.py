@@ -1446,9 +1446,13 @@ console.log(JSON.stringify({
                 "unvested_tranches": [{"grant_id": "B-1", "vest_date": "2027-02-01", "shares": 75, "orig_qty": 75}]
             }))
 
-            # Create Unknown file (corrupt or unrecognizable)
-            unknown_file = stmts_dir / "Unknown.txt"
-            unknown_file.write_text("Unrecognizable statement content")
+            # Create Unsupported file (unrecognizable format)
+            unsupported_file = stmts_dir / "Unsupported.txt"
+            unsupported_file.write_text("Unrecognizable statement content")
+
+            # Create Parse Error file (matches GenericGrantJsonPlugin detect(), fails parse())
+            parse_err_file = stmts_dir / "Broken.grants.json"
+            parse_err_file.write_text(json.dumps({"unvested_tranches": []}))
 
             with patch("config.get_portfolio_dir", return_value=p_dir), \
                  patch("config.get_statements_dir", return_value=stmts_dir), \
@@ -1457,24 +1461,31 @@ console.log(JSON.stringify({
 
                 res = handle_list_statements("test_p")
                 self.assertTrue(res["ok"])
-                self.assertEqual(res["counts"]["processed"], 1)
-                self.assertEqual(res["counts"]["available"], 1)
-                self.assertEqual(res["counts"]["unknown"], 1)
-                self.assertTrue(res["has_available"])
+                self.assertEqual(res["counts"]["ingested"], 1)
+                self.assertEqual(res["counts"]["ready"], 1)
+                self.assertEqual(res["counts"]["unsupported"], 1)
+                self.assertEqual(res["counts"]["parse_error"], 1)
+                self.assertTrue(res["has_ready"])
 
                 file_map = {f["filename"]: f for f in res["files"]}
-                self.assertEqual(file_map["Processed.grants.json"]["status"], "Processed")
+                self.assertEqual(file_map["Processed.grants.json"]["status"], "Ingested")
                 self.assertEqual(file_map["Processed.grants.json"]["status_color"], "gray")
 
-                self.assertEqual(file_map["Available.grants.json"]["status"], "Available")
+                self.assertEqual(file_map["Available.grants.json"]["status"], "Ready to Ingest")
                 self.assertEqual(file_map["Available.grants.json"]["status_color"], "green")
                 self.assertEqual(file_map["Available.grants.json"]["date"], "2026-11-05")
 
-                self.assertEqual(file_map["Unknown.txt"]["status"], "Unknown")
-                self.assertEqual(file_map["Unknown.txt"]["status_color"], "red")
-                self.assertIsNotNone(file_map["Unknown.txt"]["error"])
+                self.assertEqual(file_map["Unsupported.txt"]["status"], "Unsupported")
+                self.assertEqual(file_map["Unsupported.txt"]["status_color"], "red")
+                self.assertIsNone(file_map["Unsupported.txt"]["plugin_id"])
+                self.assertIsNotNone(file_map["Unsupported.txt"]["error"])
 
-                # Demo Mode: counts["total"] remains exact integer count (not scaled by k), and processed PDFs skip extraction
+                self.assertEqual(file_map["Broken.grants.json"]["status"], "Parse Error")
+                self.assertEqual(file_map["Broken.grants.json"]["status_color"], "orange")
+                self.assertIsNotNone(file_map["Broken.grants.json"]["plugin_id"])
+                self.assertIsNotNone(file_map["Broken.grants.json"]["error"])
+
+                # Demo Mode: counts["total"] remains exact integer count (not scaled by k), and ingested PDFs skip extraction
                 pdf_file = stmts_dir / "ProcessedStmt.pdf"
                 pdf_file.write_bytes(b"%PDF-1.4\n%fake\n")
                 pdf_hash = hashlib.sha256(pdf_file.read_bytes()).hexdigest()
@@ -1499,7 +1510,10 @@ console.log(JSON.stringify({
                     demo_res = handle_list_statements("demo_portfolio")
                 self.assertTrue(demo_res["ok"])
                 self.assertEqual(demo_res["portfolio_id"], "demo_portfolio")
-                self.assertEqual(demo_res["counts"], {"processed": 2, "available": 1, "unknown": 1, "total": 4})
+                self.assertEqual(
+                    demo_res["counts"],
+                    {"ingested": 2, "ready": 1, "unsupported": 1, "parse_error": 1, "total": 5},
+                )
                 self.assertEqual(extracted_pdfs, [])
 
     def test_scenarios_card_keyboard_nav_and_active_cyan_ring(self) -> None:

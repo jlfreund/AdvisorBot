@@ -823,7 +823,7 @@
                       <span class="proj-collapse-sep">|</span>
                       <span class="proj-collapse-summary mono" id="proj-sec-statements-summary">Scanning statements&hellip;</span>
                     </div>
-                    <span class="pill pill-amber mono proj-collapse-status-pill has-tip" id="proj-sec-statements-pill">Needs Review</span>
+                    <span class="pill pill-amber mono proj-collapse-status-pill has-tip" id="proj-sec-statements-pill">Scanning&hellip;</span>
                   </div>
                   <div class="proj-collapse-body">
                     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -835,8 +835,8 @@
                         <button type="button" class="btn" id="proj-statements-rescan-btn" style="font-size:11.5px;padding:5px 12px;font-weight:600;display:inline-flex;align-items:center;gap:5px;cursor:pointer;" onclick="rescanPortfolioStatements()" title="Rescan statements directory and re-execute parser dry runs">
                           <span id="proj-statements-rescan-lbl">&#8635; Rescan</span>
                         </button>
-                        <button type="button" class="btn btn-green" id="proj-portfolio-refresh-btn" style="font-size:11.5px;padding:5px 14px;font-weight:600;display:inline-flex;align-items:center;gap:6px;cursor:pointer;opacity:0.45;" onclick="triggerPortfolioRefresh()" disabled title="Run ingest pipeline for the currently active portfolio (unghosted when Available statements exist)">
-                          <span id="proj-portfolio-refresh-lbl">&#9881; Portfolio Refresh</span>
+                        <button type="button" class="btn btn-green" id="proj-portfolio-refresh-btn" style="font-size:11.5px;padding:5px 14px;font-weight:600;display:inline-flex;align-items:center;gap:6px;cursor:pointer;opacity:0.45;" onclick="triggerPortfolioRefresh()" disabled title="Ingest validated statements for the currently active portfolio (enabled when Ready to Ingest statements exist)">
+                          <span id="proj-portfolio-refresh-lbl">&#9881; Ingest New Statements</span>
                         </button>
                       </div>
                     </div>
@@ -861,7 +861,7 @@
                     </div>
 
                     <div style="display:flex;justify-content:space-between;align-items:center;margin-top:2px;font-size:11px;color:#64748b;flex-wrap:wrap;gap:4px;">
-                      <div id="proj-statements-status-summary" class="mono">0 Processed &bull; 0 Available &bull; 0 Unknown</div>
+                      <div id="proj-statements-status-summary" class="mono">0 Ingested &bull; 0 Ready to Ingest &bull; 0 Unsupported &bull; 0 Parse Errors</div>
                       <div id="proj-statements-action-msg" class="mono" style="font-size:11px;min-height:16px;"></div>
                     </div>
                   </div>
