@@ -3,10 +3,21 @@
 
 from __future__ import annotations
 
+import re
+
+from ingest.audit import audit_text_statement
 from ingest.errors import StatementParseError
 from ingest.framework import IngestContext, StatementPlugin
 from ingest.models import ParsedStatement
 from ingest.morgan_stanley import parse_ms_quarterly
+
+_MS_QTR_KNOWN_TOTALS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^total\s+(?:account\s+value|income(?:\s*\(.*\))?|value|cash|shares?)\b", re.IGNORECASE),
+)
+
+_MS_QTR_IGNORED_PRODUCTS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bForeign\s+Currency\s+Deposits\s+are\s+reflected\s+in\s+U\.?S\.?\s+dollars\b", re.IGNORECASE),
+)
 
 
 class MorganStanleyQuarterlyPlugin(StatementPlugin):
@@ -39,3 +50,12 @@ class MorganStanleyQuarterlyPlugin(StatementPlugin):
                 plugin_id=self.plugin_id,
                 file_path=ctx.file_path,
             ) from exc
+
+    def audit(self, stmt: ParsedStatement, ctx: IngestContext) -> None:
+        audit_text_statement(
+            ctx,
+            stmt,
+            plugin_id=self.plugin_id,
+            known_total_patterns=_MS_QTR_KNOWN_TOTALS,
+            ignored_product_line_patterns=_MS_QTR_IGNORED_PRODUCTS,
+        )

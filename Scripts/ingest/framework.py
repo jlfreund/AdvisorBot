@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from db.database import PortfolioDB
-from ingest.audit import audit_statement_parse
+from ingest.audit import audit_universal_invariants
 from ingest.errors import IngestDiagnostic, StatementChecksumError, StatementDetectError
 from ingest.models import ParsedStatement
 
@@ -155,10 +155,19 @@ class StatementPlugin(ABC):
         """Optional hook run after batch statement ingestion to reconcile cross-statement state."""
         return None
 
+    def audit(self, stmt: ParsedStatement, ctx: IngestContext) -> None:
+        """
+        Optional plugin-specific pessimistic audit hook run during `dry_run()`.
+        Subclasses override this to flag institution-specific unhandled sections,
+        unconsumed holding lines, or suspicious language while passing cleanly on
+        known benign statement layouts.
+        """
+        return None
+
     def dry_run(self, ctx: IngestContext, *, db: PortfolioDB | None = None) -> tuple[bool, ParsedStatement | None, str | None]:
         """
-        Executes a dry-run detection, parse, strict checksum verification, and pessimistic
-        semantic audit of `ctx.file_path` without altering DB or state.
+        Executes a dry-run detection, parse, strict checksum verification, universal
+        accounting/continuity invariants, and plugin-specific `audit()` without altering DB.
         Emits a pass/fail signal:
           - Returns (True, parsed_stmt, None) on pass (inspect `ctx.diagnostics` for FLAG warnings).
           - Returns (False, None, error_message) on fail.
@@ -171,7 +180,8 @@ class StatementPlugin(ABC):
             if stmt is None:
                 return False, None, f"Plugin '{self.plugin_id}' parse returned None"
             self.verify_checksum(stmt, ctx, strict=True)
-            audit_statement_parse(ctx, stmt, plugin_id=self.plugin_id, db=db)
+            audit_universal_invariants(ctx, stmt, plugin_id=self.plugin_id, db=db)
+            self.audit(stmt, ctx)
             return True, stmt, None
         except Exception as exc:
             return False, None, f"Plugin '{self.plugin_id}' parse error: {exc}"

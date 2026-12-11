@@ -3,10 +3,22 @@
 
 from __future__ import annotations
 
+import re
+
+from ingest.audit import audit_text_statement
 from ingest.errors import StatementParseError
 from ingest.framework import IngestContext, StatementPlugin
 from ingest.models import ParsedStatement
 from ingest.morgan_stanley import parse_ms_unvested_gsu
+
+_MS_UNV_KNOWN_TOTALS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^total\b", re.IGNORECASE),
+)
+
+_MS_UNV_IGNORED_SUSPICIOUS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bRestricted\s+Shares\s+Vesting\b", re.IGNORECASE),
+    re.compile(r"\bRestricted\s+(?:Stock|Shares)\b", re.IGNORECASE),
+)
 
 
 class MorganStanleyUnvestedPlugin(StatementPlugin):
@@ -39,3 +51,13 @@ class MorganStanleyUnvestedPlugin(StatementPlugin):
                 plugin_id=self.plugin_id,
                 file_path=ctx.file_path,
             ) from exc
+
+    def audit(self, stmt: ParsedStatement, ctx: IngestContext) -> None:
+        audit_text_statement(
+            ctx,
+            stmt,
+            plugin_id=self.plugin_id,
+            known_total_patterns=_MS_UNV_KNOWN_TOTALS,
+            ignored_suspicious_line_patterns=_MS_UNV_IGNORED_SUSPICIOUS,
+            holding_row_pattern=None,
+        )

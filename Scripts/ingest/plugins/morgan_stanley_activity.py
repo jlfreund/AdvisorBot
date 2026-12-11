@@ -28,3 +28,12 @@ class MorganStanleyActivityXlsxPlugin(StatementPlugin):
                 plugin_id=self.plugin_id,
                 file_path=ctx.file_path,
             ) from exc
+
+    def audit(self, stmt: ParsedStatement, ctx: IngestContext) -> None:
+        if not stmt.gsu_releases and not stmt.gsu_withdrawals:
+            ctx.add_diagnostic(
+                "FLAG",
+                "EMPTY_ACTIVITY_WORKBOOK",
+                "Morgan Stanley activity workbook contained zero releases and zero withdrawals.",
+                plugin_id=self.plugin_id,
+            )

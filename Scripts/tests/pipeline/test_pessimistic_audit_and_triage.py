@@ -21,12 +21,13 @@ import pytest
 
 from config import load_config, save_config
 from db.database import PortfolioDB
-from ingest.audit import audit_statement_parse
+from ingest.audit import audit_text_statement, audit_universal_invariants
 from ingest.errors import StatementChecksumError
 from ingest.framework import IngestContext, StatementPlugin
 from ingest.models import ParsedPosition, ParsedStatement
 from ingest.morgan_stanley import parse_ms_unvested_gsu
 from ingest.pipeline import ingest_statements
+from ingest.plugins.wells_fargo import WellsFargoSnapshotPlugin
 from ingest.redactor import StatementRedactor
 from ingest.triage import triage_portfolio_statements
 from privacy import default_privacy_config
@@ -130,11 +131,19 @@ def test_pessimistic_audit__flags_unhandled_section_suspicious_note_and_unconsum
             )
         ],
     )
-    diags = audit_statement_parse(ctx, stmt, plugin_id="wells_fargo_snapshot")
+    diags = audit_text_statement(ctx, stmt, plugin_id="wells_fargo_snapshot")
     codes = {d.code for d in diags}
     assert "UNHANDLED_SECTION" in codes
     assert "SUSPICIOUS_CORPORATE_ACTION" in codes
     assert "UNCONSUMED_HOLDING_LINE" in codes
+
+    # Calling WellsFargoSnapshotPlugin.audit() directly also surfaces these real anomalies
+    ctx2 = IngestContext(file_path=f, rel_path="wfa_test.pdf", pages=pages)
+    WellsFargoSnapshotPlugin().audit(stmt, ctx2)
+    codes2 = {d.code for d in ctx2.diagnostics}
+    assert "UNHANDLED_SECTION" in codes2
+    assert "SUSPICIOUS_CORPORATE_ACTION" in codes2
+    assert "UNCONSUMED_HOLDING_LINE" in codes2
 
 
 @pytest.mark.feature("ingest")
@@ -198,7 +207,7 @@ def test_pessimistic_audit__flags_cost_basis_and_position_count_drop_from_db(tmp
                 )
             ],
         )
-        diags = audit_statement_parse(ctx, stmt, plugin_id="broker_pdf", db=db)
+        diags = audit_universal_invariants(ctx, stmt, plugin_id="broker_pdf", db=db)
         codes = {d.code for d in diags}
         assert "COST_BASIS_COVERAGE_DROP" in codes
         assert "POSITION_COUNT_DROP" in codes
@@ -455,6 +464,7 @@ def test_triage_engine__tier1_clearance_and_demo_mode_blocking(tmp_path):
 
     plug_dir.joinpath("tier1_txt_plugin.py").write_text(
         """
+from ingest.audit import audit_text_statement
 from ingest.framework import IngestContext, StatementPlugin
 from ingest.models import ParsedPosition, ParsedStatement
 
@@ -464,6 +474,8 @@ class Tier1TxtPlugin(StatementPlugin):
     supported_extensions = (".txt",)
     def detect(self, ctx: IngestContext) -> float:
         return 0.95 if "TIER1_TEST" in ctx.full_text else 0.0
+    def audit(self, stmt: ParsedStatement, ctx: IngestContext) -> None:
+        audit_text_statement(ctx, stmt, plugin_id=self.plugin_id)
     def parse(self, ctx: IngestContext) -> ParsedStatement:
         return ParsedStatement(
             doc_type="TIER1_TXT",

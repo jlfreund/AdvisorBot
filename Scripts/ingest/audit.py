@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """
-Pessimistic semantic audit checks for parsed financial statements.
+Pessimistic statement audit helpers & universal accounting/continuity invariants.
 
-Surfaces structural, mathematical, coverage, and linguistic anomalies into
-`IngestContext.diagnostics` so evolved statement layouts, unparsed new products,
-or risky footnotes never pass silently without inspection or AI triage.
+Universal invariants (`audit_universal_invariants`) apply to every plugin:
+  - Non-zero `reported_total` with zero extracted positions/sources
+  - Sharp drops in `cost_basis` coverage or position count vs. prior SQLite snapshots
+
+Institution-specific text/layout/language checks live in each plugin's `audit(stmt, ctx)`
+method, optionally delegating to `audit_text_statement(...)` with that institution's own
+known section totals, boilerplate exclusions, and suspicious-language rules so clean
+statements pass with zero false positives.
 """
 
 from __future__ import annotations
@@ -12,29 +17,19 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from typing import Any
+from typing import Any, Sequence
 
 from ingest.errors import IngestDiagnostic
 from ingest.models import ParsedStatement
 
-# Known section totals across supported built-in institutions (case-insensitive prefix/match).
-_KNOWN_TOTAL_SECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^total\s+(?:cash\s+and\s+sweep\s+balances?|cash\s+alternatives?)\b", re.IGNORECASE),
-    re.compile(r"^total\s+(?:stocks?(?:\s+and\s+etfs?)?|equit(?:y|ies))\b", re.IGNORECASE),
-    re.compile(r"^total\s+(?:open\s+end\s+)?mutual\s+funds?\b", re.IGNORECASE),
-    re.compile(r"^total\s+(?:municipal\s+bonds?|fixed\s+income)\b", re.IGNORECASE),
-    re.compile(r"^total\s+(?:fixed\s+annuities|indexed\s+annuities|variable\s+annuities|annuities/insurance)\b", re.IGNORECASE),
-    re.compile(r"^total\s+(?:account\s+value|portfolio(?:\s+value)?|assets?|holdings|market\s+value|cost(?:\s+basis)?|estimated|est\.?\s+annual\s+income|premium\(s\))\b", re.IGNORECASE),
-    re.compile(r"^total\s+(?:value|deposits?|withdrawals?|contributions?|distributions?|activity|income|dividends?|interest|fees?)\b", re.IGNORECASE),
+DEFAULT_SUSPICIOUS_LANGUAGE_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("CORPORATE_ACTION", re.compile(r"\b(?:spin[-\s]?off|spinoff|merger|tender\s+offer|reverse\s+split|stock\s+split|ticker\s+change|symbol\s+change|reorganization|delisted)\b", re.IGNORECASE)),
+    ("ACCOUNT_STATUS_OR_TRANSFER", re.compile(r"\b(?:account\s+closed|frozen|restricted|rollover|in[-\s]?plan\s+conversion|direct\s+transfer|acat\s+transfer|liquidation|termination)\b", re.IGNORECASE)),
+    ("MARGIN_OR_COLLATERAL", re.compile(r"\b(?:margin\s+call|collateral|pledged\s+asset|debit\s+balance|forced\s+sale)\b", re.IGNORECASE)),
+    ("VALUATION_OR_FEE_CAVEAT", re.compile(r"\b(?:surrender\s+charge|market\s+value\s+adjustment|mva\s+applied|forfeited|unpriced|price\s+unavailable|estimated\s+value|manual\s+adjustment|held\s+outside)\b", re.IGNORECASE)),
 )
 
-_TOTAL_SECTION_LINE_RE = re.compile(
-    r"^\s*(Total\s+[A-Za-z][A-Za-z0-9 &/,()'-]{2,48}?)(?:\s{2,}|\s+\$?[\d,]+(?:\.\d+)?|$)",
-    re.IGNORECASE,
-)
-
-# High-signal asset category terms that indicate a separate product section when present on summary/total lines.
-_UNHANDLED_PRODUCT_SECTION_RE = re.compile(
+DEFAULT_UNHANDLED_PRODUCT_RE = re.compile(
     r"\b("
     r"options?|certificates?\s+of\s+deposit|brokered\s+cds?|structured\s+notes?|"
     r"alternative\s+investments?|private\s+equity|hedge\s+funds?|crypto(?:currency)?|"
@@ -45,21 +40,17 @@ _UNHANDLED_PRODUCT_SECTION_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Suspicious terms in footnotes, activity notes, or summary text that warrant deeper review.
-_SUSPICIOUS_LANGUAGE_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("CORPORATE_ACTION", re.compile(r"\b(?:spin[-\s]?off|merger|acquisition|tender\s+offer|reverse\s+split|stock\s+split|ticker\s+change|symbol\s+change|reorganization|delisted)\b", re.IGNORECASE)),
-    ("ACCOUNT_STATUS_OR_TRANSFER", re.compile(r"\b(?:account\s+closed|frozen|restricted|rollover|in[-\s]?plan\s+conversion|direct\s+transfer|acat\s+transfer|liquidation|termination)\b", re.IGNORECASE)),
-    ("MARGIN_OR_COLLATERAL", re.compile(r"\b(?:margin\s+call|collateral|pledged\s+asset|debit\s+balance|forced\s+sale)\b", re.IGNORECASE)),
-    ("VALUATION_OR_FEE_CAVEAT", re.compile(r"\b(?:surrender\s+charge|market\s+value\s+adjustment|mva\s+applied|forfeited|unpriced|price\s+unavailable|estimated\s+value|manual\s+adjustment|held\s+outside)\b", re.IGNORECASE)),
+DEFAULT_TOTAL_SECTION_LINE_RE = re.compile(
+    r"^\s*(Total\s+[A-Za-z][A-Za-z0-9 &/,()'-]{2,48}?)(?:\s{2,}|\s+\$?[\d,]+(?:\.\d+)?|$)",
+    re.IGNORECASE,
 )
 
-# Line shaped like an unparsed holding row (name + quantity + price + market value).
-_HOLDING_ROW_LIKE_RE = re.compile(
+DEFAULT_HOLDING_ROW_LIKE_RE = re.compile(
     r"^[A-Z][A-Za-z0-9 .,&/'()-]{2,48}\s+\$?[\d,]+(?:\.\d{1,6})?\s+\$?[\d,]+\.\d{2,4}\s+\$?[\d,]+\.\d{2}\b"
 )
 
-_BOILERPLATE_SKIP_RE = re.compile(
-    r"^\s*(?:Page\s+\d+|Opening\s+value|Closing\s+value|Total\s+|Subtotal|Net\s+|Subtotal\s+|"
+DEFAULT_BOILERPLATE_SKIP_RE = re.compile(
+    r"^\s*(?:Page\s+\d+|Opening\s+value|Closing\s+value|Total\s+|Subtotal|Net\s+|"
     r"DESCRIPTION\b|Account\s+Summary|Asset\s+Allocation|Activity\s+detail|Cash\s+flow|Statement\s+period|"
     r"Deposits\b|Withdrawals\b|Dividends\b|Interest\b|Market\s+appreciation|Change\s+in\s+value|"
     r"Beginning\s+value|Ending\s+value)",
@@ -101,7 +92,7 @@ def _line_is_already_explained(line: str, stmt: ParsedStatement, known_tokens: s
     return False
 
 
-def _add_diag(
+def add_diagnostic_unique(
     ctx: Any,
     *,
     severity: str,
@@ -129,25 +120,20 @@ def _add_diag(
     )
 
 
-def audit_statement_parse(
+def audit_universal_invariants(
     ctx: Any,
     stmt: ParsedStatement,
-    plugin_id: str | None = None,
     *,
+    plugin_id: str | None = None,
     db: Any | None = None,
 ) -> list[IngestDiagnostic]:
     """
-    Runs pessimistic post-parse audits against `ctx` and `stmt`.
-    Emits `FLAG` / `WARNING` / `ERROR` diagnostics onto `ctx.diagnostics` when:
-      1) `reported_total > 0` yet zero positions were extracted,
-      2) Unhandled `Total <Section>` or new product categories appear in text,
-      3) Unconsumed holding-like numeric rows appear on PDF/text pages,
-      4) Suspicious corporate-action, margin, transfer, or valuation caveats appear,
-      5) Prior DB snapshots for the same account show sharp cost-basis or holding drops.
+    Runs universal, institution-agnostic audit invariants:
+      1) `reported_total > 0` yet zero positions/tax_sources extracted
+      2) Historical DB continuity checks (`cost_basis` coverage drop or sharp position drop)
     """
-    # 1. Empty positions on positive reported total
     if stmt.reported_total is not None and float(stmt.reported_total) > 0.01 and not stmt.positions and not stmt.tax_sources:
-        _add_diag(
+        add_diagnostic_unique(
             ctx,
             severity="FLAG",
             code="EMPTY_POSITIONS_NONZERO_TOTAL",
@@ -159,97 +145,6 @@ def audit_statement_parse(
             page_number=1,
         )
 
-    # Skip line-level PDF/text heuristics for structured JSON/XML/XLSX payloads.
-    ext = ctx.file_path.suffix.lower() if ctx.file_path else ""
-    is_text_doc = bool(ctx.pages is not None or ext in (".pdf", ".txt", ".csv", ".tsv"))
-    pages = ctx.pages if ctx.pages is not None else ([ctx.full_text] if is_text_doc else [])
-
-    if is_text_doc and pages:
-        known_tokens = _norm_num_tokens(stmt)
-        seen_suspicious_codes: set[tuple[str, int]] = set()
-        seen_sections: set[str] = set()
-        unconsumed_samples: list[tuple[int, str]] = []
-
-        for page_idx, page_txt in enumerate(pages, start=1):
-            for raw_line in page_txt.splitlines():
-                line = raw_line.strip()
-                if not line:
-                    continue
-
-                # 2a. Unhandled `Total <Section>` lines
-                tm = _TOTAL_SECTION_LINE_RE.match(line)
-                if tm:
-                    sec_label = re.sub(r"\s+", " ", tm.group(1)).strip()
-                    if not any(p.match(sec_label) for p in _KNOWN_TOTAL_SECTION_PATTERNS):
-                        norm_sec = sec_label.lower()
-                        if norm_sec not in seen_sections:
-                            seen_sections.add(norm_sec)
-                            _add_diag(
-                                ctx,
-                                severity="FLAG",
-                                code="UNHANDLED_SECTION",
-                                message=f"Detected potentially unhandled statement section '{sec_label}' on page {page_idx}.",
-                                plugin_id=plugin_id,
-                                page_number=page_idx,
-                                excerpt=line,
-                            )
-
-                # 2b. Unhandled product category headings / summary rows
-                pm = _UNHANDLED_PRODUCT_SECTION_RE.search(line)
-                if pm and not _line_is_already_explained(line, stmt, known_tokens):
-                    # Avoid flagging marketing/disclosure prose lines by requiring short heading or numeric amount
-                    if len(line) <= 90 or re.search(r"\$?[\d,]+\.\d{2}\b", line):
-                        prod = pm.group(1).strip()
-                        prod_key = f"prod:{prod.lower()}"
-                        if prod_key not in seen_sections:
-                            seen_sections.add(prod_key)
-                            _add_diag(
-                                ctx,
-                                severity="FLAG",
-                                code="UNHANDLED_PRODUCT_CATEGORY",
-                                message=f"Detected unrecognized product/category mention '{prod}' on page {page_idx}.",
-                                plugin_id=plugin_id,
-                                page_number=page_idx,
-                                excerpt=line,
-                            )
-
-                # 3. Suspicious language / footnote scanner
-                for rule_code, pat in _SUSPICIOUS_LANGUAGE_RULES:
-                    if pat.search(line) and not _line_is_already_explained(line, stmt, known_tokens):
-                        key = (rule_code, page_idx)
-                        if key not in seen_suspicious_codes:
-                            seen_suspicious_codes.add(key)
-                            _add_diag(
-                                ctx,
-                                severity="FLAG",
-                                code=f"SUSPICIOUS_{rule_code}",
-                                message=f"Suspicious statement language ({rule_code.lower().replace('_', ' ')}) on page {page_idx}.",
-                                plugin_id=plugin_id,
-                                page_number=page_idx,
-                                excerpt=line,
-                            )
-
-                # 4. Unconsumed holding-like numeric row
-                if (
-                    not _BOILERPLATE_SKIP_RE.match(line)
-                    and _HOLDING_ROW_LIKE_RE.match(line)
-                    and not _line_is_already_explained(line, stmt, known_tokens)
-                ):
-                    if len(unconsumed_samples) < 3:
-                        unconsumed_samples.append((page_idx, line))
-
-        for pno, sample_ln in unconsumed_samples:
-            _add_diag(
-                ctx,
-                severity="FLAG",
-                code="UNCONSUMED_HOLDING_LINE",
-                message=f"Holding-like numeric row on page {pno} was not claimed by any parsed position.",
-                plugin_id=plugin_id,
-                page_number=pno,
-                excerpt=sample_ln,
-            )
-
-    # 5. Historical continuity & metadata coverage check against DB
     if db is not None and stmt.account_id and stmt.positions:
         try:
             prev_row = db.conn.execute(
@@ -277,7 +172,7 @@ def audit_statement_parse(
                     cur_eq = [p for p in stmt.positions if p.asset_class in ("EQUITY", "ETF", "MUTUAL_FUND")]
                     cur_cb_cnt = sum(1 for p in cur_eq if p.cost_basis is not None)
                     if prev_eq and prev_cb_cnt >= max(1, len(prev_eq) // 2) and cur_eq and cur_cb_cnt == 0:
-                        _add_diag(
+                        add_diagnostic_unique(
                             ctx,
                             severity="FLAG",
                             code="COST_BASIS_COVERAGE_DROP",
@@ -291,7 +186,7 @@ def audit_statement_parse(
                     prev_cnt = len(prev_snaps)
                     cur_cnt = len(stmt.positions)
                     if prev_cnt >= 4 and cur_cnt <= max(1, prev_cnt // 2):
-                        _add_diag(
+                        add_diagnostic_unique(
                             ctx,
                             severity="FLAG",
                             code="POSITION_COUNT_DROP",
@@ -303,6 +198,131 @@ def audit_statement_parse(
                         )
         except Exception:
             pass
+
+    return list(ctx.diagnostics)
+
+
+def audit_text_statement(
+    ctx: Any,
+    stmt: ParsedStatement,
+    *,
+    plugin_id: str | None,
+    known_total_patterns: Sequence[re.Pattern[str]] = (),
+    unhandled_product_pattern: re.Pattern[str] | None = DEFAULT_UNHANDLED_PRODUCT_RE,
+    ignored_product_line_patterns: Sequence[re.Pattern[str]] = (),
+    suspicious_rules: Sequence[tuple[str, re.Pattern[str]]] = DEFAULT_SUSPICIOUS_LANGUAGE_RULES,
+    ignored_suspicious_line_patterns: Sequence[re.Pattern[str]] = (),
+    holding_row_pattern: re.Pattern[str] | None = DEFAULT_HOLDING_ROW_LIKE_RE,
+    ignored_holding_line_patterns: Sequence[re.Pattern[str]] = (),
+    boilerplate_skip_patterns: Sequence[re.Pattern[str]] = (DEFAULT_BOILERPLATE_SKIP_RE,),
+    skip_after_section_patterns: Sequence[re.Pattern[str]] = (),
+) -> list[IngestDiagnostic]:
+    """
+    Reusable parameterized text/PDF audit helper called by individual plugins from `audit(stmt, ctx)`.
+    Each plugin supplies its own known section totals and institution-specific benign line exclusions
+    so only genuine anomalies or unrecognized sections emit `FLAG` diagnostics.
+    """
+    ext = ctx.file_path.suffix.lower() if ctx.file_path else ""
+    is_text_doc = bool(ctx.pages is not None or ext in (".pdf", ".txt", ".csv", ".tsv"))
+    pages = ctx.pages if ctx.pages is not None else ([ctx.full_text] if is_text_doc else [])
+    if not is_text_doc or not pages:
+        return list(ctx.diagnostics)
+
+    known_tokens = _norm_num_tokens(stmt)
+    seen_suspicious_codes: set[tuple[str, int]] = set()
+    seen_sections: set[str] = set()
+    unconsumed_samples: list[tuple[int, str]] = []
+
+    for page_idx, page_txt in enumerate(pages, start=1):
+        skip_holding_scan_for_page = False
+        for raw_line in page_txt.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+
+            if skip_after_section_patterns and any(p.search(line) for p in skip_after_section_patterns):
+                skip_holding_scan_for_page = True
+
+            # 1. Unhandled `Total <Section>` lines
+            tm = DEFAULT_TOTAL_SECTION_LINE_RE.match(line)
+            if tm:
+                sec_label = re.sub(r"\s+", " ", tm.group(1)).strip()
+                if not any(p.match(sec_label) for p in known_total_patterns):
+                    norm_sec = sec_label.lower()
+                    if norm_sec not in seen_sections:
+                        seen_sections.add(norm_sec)
+                        add_diagnostic_unique(
+                            ctx,
+                            severity="FLAG",
+                            code="UNHANDLED_SECTION",
+                            message=f"Detected potentially unhandled statement section '{sec_label}' on page {page_idx}.",
+                            plugin_id=plugin_id,
+                            page_number=page_idx,
+                            excerpt=line,
+                        )
+
+            # 2. Unhandled product category headings / summary rows
+            if unhandled_product_pattern is not None:
+                pm = unhandled_product_pattern.search(line)
+                if (
+                    pm
+                    and not any(p.search(line) for p in ignored_product_line_patterns)
+                    and not _line_is_already_explained(line, stmt, known_tokens)
+                ):
+                    if len(line) <= 90 or re.search(r"\$?[\d,]+\.\d{2}\b", line):
+                        prod = pm.group(1).strip()
+                        prod_key = f"prod:{prod.lower()}"
+                        if prod_key not in seen_sections:
+                            seen_sections.add(prod_key)
+                            add_diagnostic_unique(
+                                ctx,
+                                severity="FLAG",
+                                code="UNHANDLED_PRODUCT_CATEGORY",
+                                message=f"Detected unrecognized product/category mention '{prod}' on page {page_idx}.",
+                                plugin_id=plugin_id,
+                                page_number=page_idx,
+                                excerpt=line,
+                            )
+
+            # 3. Suspicious language / footnote scanner
+            if not any(p.search(line) for p in ignored_suspicious_line_patterns):
+                for rule_code, pat in suspicious_rules:
+                    if pat.search(line) and not _line_is_already_explained(line, stmt, known_tokens):
+                        key = (rule_code, page_idx)
+                        if key not in seen_suspicious_codes:
+                            seen_suspicious_codes.add(key)
+                            add_diagnostic_unique(
+                                ctx,
+                                severity="FLAG",
+                                code=f"SUSPICIOUS_{rule_code}",
+                                message=f"Suspicious statement language ({rule_code.lower().replace('_', ' ')}) on page {page_idx}.",
+                                plugin_id=plugin_id,
+                                page_number=page_idx,
+                                excerpt=line,
+                            )
+
+            # 4. Unconsumed holding-like numeric row
+            if (
+                not skip_holding_scan_for_page
+                and holding_row_pattern is not None
+                and not any(p.match(line) for p in boilerplate_skip_patterns)
+                and not any(p.search(line) for p in ignored_holding_line_patterns)
+                and holding_row_pattern.match(line)
+                and not _line_is_already_explained(line, stmt, known_tokens)
+            ):
+                if len(unconsumed_samples) < 3:
+                    unconsumed_samples.append((page_idx, line))
+
+    for pno, sample_ln in unconsumed_samples:
+        add_diagnostic_unique(
+            ctx,
+            severity="FLAG",
+            code="UNCONSUMED_HOLDING_LINE",
+            message=f"Holding-like numeric row on page {pno} was not claimed by any parsed position.",
+            plugin_id=plugin_id,
+            page_number=pno,
+            excerpt=sample_ln,
+        )
 
     return list(ctx.diagnostics)
 
