@@ -100,7 +100,16 @@ class CustomBrokeragePlugin(StatementPlugin):
             reported_total=28000.00,         # Reconciled within ±$0.05 against sum(positions)
             positions=positions,
         )
+
+    def audit(self, stmt: ParsedStatement, ctx: IngestContext) -> None:
+        # Optional: call `audit_text_statement(ctx, stmt, plugin_id=self.plugin_id, ...)`
+        # from `ingest.audit` with this institution's known section totals and boilerplate
+        # exclusions so unexpected sections/notes raise `FLAG` diagnostics while valid
+        # baseline statements pass with 0 flags.
+        return None
 ```
+
+> **Note on Checksums & Pessimistic Auditing**: `StatementPlugin.dry_run()` and `ingest_statements()` enforce `verify_checksum(stmt, ctx, strict=True)` and universal DB continuity checks (`audit_universal_invariants`) automatically. Adding a custom `audit(stmt, ctx)` hook lets your plugin flag institution-specific unhandled sections, unconsumed holding rows, or risky footnotes—which engage the 3-tier AI triage pipeline (`Tier 1` clear, `Tier 2` regression-gated upgrade, `Tier 3` `AI Chat` escalation) behind `StatementRedactor` + Privacy Shield.
 
 ---
 

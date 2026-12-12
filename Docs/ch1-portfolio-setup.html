@@ -237,7 +237,7 @@ python -m pip install -e ".[mcp,ingest,ui]"   # Add ,dev if running pytest
                 <tr><th style="width:155px;">Settings Tab</th><th>Capabilities</th></tr>
               </thead>
               <tbody>
-                <tr><td><strong>1. Portfolio</strong></td><td>Create/select/delete portfolios, set Name, Annual Burn Rate slider, Tax Jurisdiction / MFJ / Minimum Tax Bracket Floor, upload or AI-generate a 240&times;64 Site Graphic (10 presets, 10 slots), and audit/ingest statements (<code>&#8635; Rescan</code> / <code>&#9881; Portfolio Refresh</code>).</td></tr>
+                <tr><td><strong>1. Portfolio</strong></td><td>Create/select/delete portfolios, set Name, Annual Burn Rate slider, Tax Jurisdiction / MFJ / Minimum Tax Bracket Floor, upload or AI-generate a 240&times;64 Site Graphic (10 presets, 10 slots), and audit/triage/ingest statements (<code>&#8635; Rescan</code> / <code>&#9881; Ingest New Statements</code>).</td></tr>
                 <tr><td><strong>2. Family Members</strong></td><td>Investors &amp; beneficiaries, Birthdate, Milestone Age, Designated RMD Owner, <strong>Pre-Retirement Work Plans &amp; 401(k)/IRA Contributions</strong>, Default Social Security Claim Age, and <strong><code>ssa.gov</code> XML upload</strong> (<code>Select ssa.gov XML file</code>).</td></tr>
                 <tr><td><strong>3. Symbols</strong></td><td>Up to <strong>10 verified Yahoo tickers or market indices</strong> (<code>AAPL</code>, <code>VTI</code>, <code>NASDAQ</code>, <code>SP500</code>, <code>DJIA</code>, <code>VIX</code>); drag item <strong>#1</strong> to set your Primary Equity.</td></tr>
                 <tr><td><strong>4. Prompts</strong></td><td>Create or edit reusable AI Chat quick-prompts saved per portfolio.</td></tr>
@@ -346,25 +346,48 @@ Set-Content -Path Portfolios\_active.json -Encoding ascii -Value '{"active_portf
         </details>
 
         <!-- Step 4 -->
-        <h3 id="portfolio-settings-audit"><span class="step-num">4</span> Rescan &amp; Refresh</h3>
-        <p>In <strong>Settings (⚙️) &rarr; Portfolio</strong>, click <strong>&#8635; Rescan</strong> and then click <strong>&#9881; Portfolio Refresh</strong> to ingest green <strong>Available</strong> files—if any files stay red <strong>Unknown</strong>, proceed to Step 5.</p>
+        <h3 id="portfolio-settings-audit"><span class="step-num">4</span> Rescan, Audit &amp; Ingest</h3>
+        <p>Opening <strong>Settings (⚙️) &rarr; Portfolio</strong> (or clicking <strong>&#8635; Rescan</strong>) runs a non-destructive dry run across <code>Statements/</code> (detection, parsing, strict checksum reconciliation, universal continuity checks, and per-plugin <code>audit()</code>). Click <strong>&#9881; Ingest New Statements</strong> to import green <strong>Ready to Ingest</strong> files into <code>portfolio.sqlite</code> and rebuild the dashboard.</p>
+        <p>If any file triggers an <strong>Unsupported</strong>, <strong>Parse Error</strong>, or pessimistic <code>FLAG</code> diagnostic and a Direct API LLM is configured, background <strong>3-Tier AI Triage</strong> automatically analyzes a PII-redacted excerpt (via <code>StatementRedactor</code> + Privacy Shield):</p>
+        <ul>
+          <li><strong>Tier 1 (Silent Clear)</strong>: Confirms a benign boilerplate flag when checksums already reconciled and promotes the file to <strong>Ready to Ingest</strong> (cached in <code>statement_triage_cache</code>).</li>
+          <li><strong>Tier 2 (Safe Plugin Upgrade)</strong>: Synthesizes an updated custom plugin in <code>Portfolios/&lt;slug&gt;/Plugins/</code> and runs a mandatory local regression check against <em>every</em> previously <strong>Ingested</strong> statement in <code>portfolio.sqlite</code> before promoting the file to <strong>Ready to Ingest</strong>.</li>
+          <li><strong>Tier 3 (<code>&#128172; AI Chat</code> Escalation)</strong>: When an issue cannot be silently resolved (or fails regression), surfaces a clickable <strong>&#128172; AI Chat</strong> capsule that closes Settings, opens the AI Chat drawer, and auto-submits a redacted diagnostic prompt with resolution options.</li>
+        </ul>
         <details class="doc-details">
           <summary>
             <span class="doc-details-title">
               <span class="doc-details-chev"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg></span>
-              <span>Status Pill Meanings &amp; Local Session Auth Details</span>
+              <span>Header &amp; Row Status Capsules + Local Session Auth Details</span>
             </span>
             <span class="doc-details-tag">Reference</span>
           </summary>
           <div class="doc-details-body">
+            <h4>Individual Row Capsules</h4>
             <table>
               <thead>
-                <tr><th>Pill Status</th><th>Meaning</th><th>Action</th></tr>
+                <tr><th>Row Capsule</th><th>Meaning</th><th>Action</th></tr>
               </thead>
               <tbody>
-                <tr><td><span class="badge" style="background:#334155;color:#cbd5e1;border:1px solid #475569;">Processed</span></td><td>Already ingested and reconciled in <code>portfolio.sqlite</code>.</td><td>None needed.</td></tr>
-                <tr><td><span class="badge badge-green">Available</span></td><td>Matched a parser dry-run and ready to ingest.</td><td>Click <strong>&#9881; Portfolio Refresh</strong> (unghosts automatically).</td></tr>
-                <tr><td><span class="badge badge-rose">Unknown</span></td><td>No enabled parser matched this layout yet.</td><td>Run Step 5 below.</td></tr>
+                <tr><td><span class="badge" style="background:#334155;color:#cbd5e1;border:1px solid #475569;">Ingested</span></td><td>Already ingested and reconciled in <code>portfolio.sqlite</code>.</td><td>None needed.</td></tr>
+                <tr><td><span class="badge badge-green">Ready to Ingest</span></td><td>Passed dry run, strict checksum, and audit checks (or cleared/upgraded by Tier 1/2 AI triage).</td><td>Click <strong>&#9881; Ingest New Statements</strong> (enables automatically).</td></tr>
+                <tr><td><span class="badge badge-blue">AI Analyzing&hellip;</span></td><td>Background 3-tier AI triage is analyzing a flagged or unrecognized file behind Privacy Shield.</td><td>Wait a moment for resolution.</td></tr>
+                <tr><td><span class="badge badge-purple">&#128172; AI Chat</span></td><td>Flagged by pessimistic <code>audit()</code> or escalated by Tier 3 triage.</td><td>Click the capsule to open AI Chat with a redacted diagnostic prompt.</td></tr>
+                <tr><td><span class="badge" style="background:rgba(249,115,22,0.20);color:#fb923c;border:1px solid rgba(249,115,22,0.50);">Parse Error</span></td><td>A registered parser matched the institution, but parsing or strict checksum failed.</td><td>Wait for AI triage or click the capsule to open AI Chat / see Step 5.</td></tr>
+                <tr><td><span class="badge badge-rose">Unsupported</span></td><td>No enabled parser recognized this statement format yet.</td><td>Wait for AI triage, click the capsule to open AI Chat, or run Step 5.</td></tr>
+              </tbody>
+            </table>
+            <h4>Top-Level Financial Statements Header Capsules</h4>
+            <table>
+              <thead>
+                <tr><th>Header Capsule</th><th>Condition</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><strong>Scanning&hellip;</strong> / <strong>No Statements</strong></td><td>Initial scan in progress, or <code>Statements/</code> is empty.</td></tr>
+                <tr><td><strong>Ingest N New Statement(s)</strong></td><td>At least <code>N</code> files are <strong>Ready to Ingest</strong>.</td></tr>
+                <tr><td><strong>AI Analyzing&hellip;</strong></td><td>Background AI triage job is running on flagged files.</td></tr>
+                <tr><td><strong>N Need(s) AI Chat</strong> / <strong>K Parse Error(s)</strong> / <strong>M Unsupported</strong></td><td>Unresolved flags or parser errors require attention before ingestion.</td></tr>
+                <tr><td><strong>&check; All Ingested</strong></td><td>Every file in <code>Statements/</code> is already <strong>Ingested</strong>.</td></tr>
               </tbody>
             </table>
             <p><strong>Why <code>--open</code> &amp; Session Auth exist:</strong> Because <code>127.0.0.1</code> is shared locally, <code>--open</code> performs a one-time <code>/?token=...</code> handshake backed by <code>Data/.session_secret</code> (<code>0600</code>), storing a 1-year <code>HttpOnly; SameSite=Strict</code> cookie so server restarts reconnect automatically. Re-run <code>--open</code> if switching between <code>127.0.0.1</code> and <code>localhost</code> or using a fresh browser profile.</p>
@@ -373,7 +396,7 @@ Set-Content -Path Portfolios\_active.json -Encoding ascii -Value '{"active_portf
 
         <!-- Step 5 -->
         <h3 id="agent-plugins"><span class="step-num">5</span> Onboard Unsupported Statements With AI</h3>
-        <p>For any statement marked <strong>Unknown</strong> (e.g. Fidelity, Schwab, Vanguard, TIAA, E*TRADE), open your AI CLI inside <code>AdvisorBot</code>, copy this prompt, and then click <strong>&#8635; Rescan</strong> &rarr; <strong>&#9881; Portfolio Refresh</strong> once it finishes:</p>
+        <p>If an <strong>Unsupported</strong> or <strong>Parse Error</strong> statement (e.g. Fidelity, Schwab, Vanguard, TIAA, E*TRADE) cannot be auto-upgraded by Tier 2 triage, click its <strong>&#128172; AI Chat</strong> capsule, or open your AI CLI inside <code>AdvisorBot</code>, copy this prompt, and then click <strong>&#8635; Rescan</strong> &rarr; <strong>&#9881; Ingest New Statements</strong> once it finishes:</p>
 
         <div class="prompt-card">
           <div class="prompt-card-hdr">
@@ -455,7 +478,8 @@ Then:
               </thead>
               <tbody>
                 <tr><td><code>.agents/skills/statement-onboarding/SKILL.md</code></td><td>Full 4-step parser onboarding guide, forecast enrichment fields, and 7-class <code>RiskClass</code> table.</td></tr>
-                <tr><td><code>Scripts/ingest/framework.py</code> &amp; <code>models.py</code></td><td><code>StatementPlugin</code> contract (<code>detect</code>, <code>parse</code>, <code>verify_checksum</code>, <code>dry_run</code>), <code>IngestContext.resolve_account_metadata()</code>, and dataclasses.</td></tr>
+                <tr><td><code>Scripts/ingest/framework.py</code> &amp; <code>models.py</code></td><td><code>StatementPlugin</code> contract (<code>detect</code>, <code>parse</code>, <code>verify_checksum</code>, <code>audit</code>, <code>dry_run</code>), <code>IngestContext.resolve_account_metadata()</code>, and dataclasses.</td></tr>
+                <tr><td><code>Scripts/ingest/audit.py</code>, <code>redactor.py</code> &amp; <code>triage.py</code></td><td>Universal continuity invariants, per-plugin <code>audit_text_statement()</code> helper, PII-safe <code>StatementRedactor</code>, and 3-tier AI triage + regression gate.</td></tr>
                 <tr><td><code>Scripts/ingest/classification.py</code></td><td>Mandatory <code>validate_risk_class()</code> gate and deterministic <code>classify_public_security()</code> helper.</td></tr>
                 <tr><td><code>Scripts/ingest/plugins/wells_fargo.py</code><br><code>Scripts/ingest/plugins/morgan_stanley_activity.py</code></td><td>Multi-position PDF plugin and StockPlan Excel <code>.xlsx</code> plugin examples.</td></tr>
                 <tr><td><code>Scripts/ingest/plugins/canonical_json.py</code><br><code>Examples/grants.example.json</code></td><td>Universal JSON schemas (<code>*.statement.json</code>, <code>*.grants.json</code>).</td></tr>
