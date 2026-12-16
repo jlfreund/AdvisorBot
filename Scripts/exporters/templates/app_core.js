@@ -3453,6 +3453,19 @@
       }));
     }
 
+    function targetPriceSpectrumColor(px, p10, p20) {
+      if (!(px > 0) || p10 == null || p20 == null || p20 <= p10) return "#eab308";
+      const t = Math.max(0, Math.min(1, (px - p10) / (p20 - p10)));
+      const c0 = [239, 68, 68];
+      const c1 = [234, 179, 8];
+      const c2 = [34, 197, 94];
+      const mix = (a, b, u) => Math.round(a + (b - a) * u);
+      const [r, g, b] = t <= 0.5
+        ? [mix(c0[0], c1[0], t * 2), mix(c0[1], c1[1], t * 2), mix(c0[2], c1[2], t * 2)]
+        : [mix(c1[0], c2[0], (t - 0.5) * 2), mix(c1[1], c2[1], (t - 0.5) * 2), mix(c1[2], c2[2], (t - 0.5) * 2)];
+      return `rgb(${r}, ${g}, ${b})`;
+    }
+
     function tightTargetPriceAxisMax(rawMax, steps = 5) {
       if (rawMax <= 0) return 500;
       const padded = rawMax * 1.04;
@@ -3535,7 +3548,7 @@
       const todayMs = todayBar ? parseIsoUtcMs(todayBar.iso) : -1;
       const todayX = (todayMs >= minMs && todayMs <= maxMs) ? xFromMs(todayMs) : null;
 
-      const histActualPts = [];
+      const histActualSamples = [];
       const hist10Pts = [], fut10Pts = [];
       const hist20Pts = [], fut20Pts = [];
       const histActualCoords = [];
@@ -3570,9 +3583,9 @@
         window._tpGeom[sIdx] = { slotX: leftX, slotW, cx, yActual, y10, y20 };
 
         if (yActual != null) {
-          const pt = `${cx.toFixed(2)},${yActual.toFixed(2)}`;
-          histActualPts.push(pt);
-          histActualCoords.push([cx, yActual]);
+          const color = targetPriceSpectrumColor(s.actualPx, s.p10, s.p20);
+          histActualSamples.push({ x: cx, y: yActual, s, color });
+          histActualCoords.push([cx, yActual, color]);
         }
         if (y10 != null) {
           const pt = `${cx.toFixed(2)},${y10.toFixed(2)}`;
@@ -3607,25 +3620,29 @@
       });
 
       // Reference dotted line at Today's live equity price extending forward (or across future-only viewports)
+      const todayMetrics = todayBar ? targetPriceMetricsForBar(todayBar, lastActualIdx) : null;
+      const curColor = todayMetrics
+        ? targetPriceSpectrumColor(curPx, todayMetrics.p10, todayMetrics.p20)
+        : "#eab308";
       if (curPx > 0 && curPx <= yMax) {
         const curY = yFromP(curPx);
         const refStartX = todayX !== null ? todayX : (samples[0].isFuture ? padL : null);
         if (refStartX !== null && refStartX < W - padR) {
-          clipped.push(`<line x1="${refStartX.toFixed(1)}" y1="${curY.toFixed(1)}" x2="${W - padR}" y2="${curY.toFixed(1)}" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="3,4" opacity="0.78" pointer-events="none"/>`);
+          clipped.push(`<line x1="${refStartX.toFixed(1)}" y1="${curY.toFixed(1)}" x2="${W - padR}" y2="${curY.toFixed(1)}" stroke="${curColor}" stroke-width="1.6" stroke-dasharray="3,4" opacity="0.82" pointer-events="none"/>`);
         }
         const symLbl = PRIMARY_SYMBOL || "Equity";
         const curTxt = `Current ${symLbl}: ${fmtUSD2(curPx)}`;
         const curW = Math.max(126, Math.ceil(curTxt.length * 6.4 + 14));
         const curYBox = Math.max(padT + 2, curY - 21);
-        clipped.push(`<rect x="${(W - padR - curW - 4).toFixed(1)}" y="${curYBox.toFixed(1)}" width="${curW}" height="17" rx="4" fill="rgba(15, 23, 42, 0.92)" stroke="#38bdf8" stroke-width="0.9" pointer-events="none"/>`);
-        clipped.push(`<text x="${(W - padR - curW / 2 - 4).toFixed(1)}" y="${(curYBox + 12).toFixed(1)}" text-anchor="middle" fill="#7dd3fc" font-size="10" font-weight="700" font-family="ui-monospace, monospace" pointer-events="none">${escHtml(curTxt)}</text>`);
+        clipped.push(`<rect x="${(W - padR - curW - 4).toFixed(1)}" y="${curYBox.toFixed(1)}" width="${curW}" height="17" rx="4" fill="rgba(15, 23, 42, 0.92)" stroke="${curColor}" stroke-width="0.9" pointer-events="none"/>`);
+        clipped.push(`<text x="${(W - padR - curW / 2 - 4).toFixed(1)}" y="${(curYBox + 12).toFixed(1)}" text-anchor="middle" fill="${curColor}" font-size="10" font-weight="700" font-family="ui-monospace, monospace" pointer-events="none">${escHtml(curTxt)}</text>`);
       }
 
       if (todayX !== null && todayX >= padL && todayX <= W - padR) {
-        clipped.push(`<line x1="${todayX.toFixed(1)}" y1="${padT}" x2="${todayX.toFixed(1)}" y2="${axisY}" stroke="#38bdf8" stroke-width="1.3" stroke-dasharray="4,3" opacity="0.85" pointer-events="none"/>`);
+        clipped.push(`<line x1="${todayX.toFixed(1)}" y1="${padT}" x2="${todayX.toFixed(1)}" y2="${axisY}" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="4,3" opacity="0.85" pointer-events="none"/>`);
         const tagX = Math.min(W - padR - 52, Math.max(padL + 2, todayX - 26));
-        clipped.push(`<rect x="${tagX.toFixed(1)}" y="${padT + 2}" width="52" height="17" rx="4" fill="#0f172a" stroke="#38bdf8" stroke-width="1" pointer-events="none"/>`);
-        clipped.push(`<text x="${(tagX + 26).toFixed(1)}" y="${padT + 14}" text-anchor="middle" fill="#7dd3fc" font-size="10" font-weight="700" pointer-events="none">TODAY</text>`);
+        clipped.push(`<rect x="${tagX.toFixed(1)}" y="${padT + 2}" width="52" height="17" rx="4" fill="#0f172a" stroke="#94a3b8" stroke-width="1" pointer-events="none"/>`);
+        clipped.push(`<text x="${(tagX + 26).toFixed(1)}" y="${padT + 14}" text-anchor="middle" fill="#e2e8f0" font-size="10" font-weight="700" pointer-events="none">TODAY</text>`);
       }
 
       const showMarkers = samples.length <= 85;
@@ -3649,15 +3666,34 @@
         }
       };
 
-      // Clean simple line series: $20M Target (Amber), $10M Target (Emerald), Actual Historical Price (Sky Blue)
-      drawSimpleLine(hist20Pts, fut20Pts, hist20Coords, fut20Coords, "#fbbf24");
-      drawSimpleLine(hist10Pts, fut10Pts, hist10Coords, fut10Coords, "#34d399");
-      drawSimpleLine(histActualPts, [], histActualCoords, [], "#38bdf8");
+      // Clean simple line series: $20M Target (Green), $10M Target (Red), Actual Price (Red->Green spectrum)
+      drawSimpleLine(hist20Pts, fut20Pts, hist20Coords, fut20Coords, "#22c55e");
+      drawSimpleLine(hist10Pts, fut10Pts, hist10Coords, fut10Coords, "#ef4444");
+      if (histActualSamples.length >= 2) {
+        for (let k = 0; k < histActualSamples.length - 1; k++) {
+          const pA = histActualSamples[k];
+          const pB = histActualSamples[k + 1];
+          const segColor = targetPriceSpectrumColor(
+            (pA.s.actualPx + pB.s.actualPx) * 0.5,
+            (pA.s.p10 != null && pB.s.p10 != null) ? (pA.s.p10 + pB.s.p10) * 0.5 : (pA.s.p10 ?? pB.s.p10),
+            (pA.s.p20 != null && pB.s.p20 != null) ? (pA.s.p20 + pB.s.p20) * 0.5 : (pA.s.p20 ?? pB.s.p20)
+          );
+          clipped.push(`<line x1="${pA.x.toFixed(2)}" y1="${pA.y.toFixed(2)}" x2="${pB.x.toFixed(2)}" y2="${pB.y.toFixed(2)}" stroke="${segColor}" stroke-width="2.4" stroke-linecap="round" pointer-events="none"/>`);
+        }
+      } else if (histActualSamples.length === 1) {
+        const pOnly = histActualSamples[0];
+        clipped.push(`<circle cx="${pOnly.x.toFixed(2)}" cy="${pOnly.y.toFixed(2)}" r="3" fill="${pOnly.color}" pointer-events="none"/>`);
+      }
+      if (showMarkers) {
+        histActualCoords.forEach(([x, y, c]) => {
+          clipped.push(`<circle cx="${x.toFixed(2)}" cy="${y.toFixed(2)}" r="2.2" fill="${c}" pointer-events="none"/>`);
+        });
+      }
 
       clipped.push(`<line id="tp-focus-line" x1="0" y1="${padT}" x2="0" y2="${axisY}" stroke="#94a3b8" stroke-width="1" stroke-dasharray="3,3" display="none" pointer-events="none"/>`);
-      clipped.push(`<circle id="tp-focus-dot-actual" cx="0" cy="0" r="4.5" fill="#38bdf8" stroke="#ffffff" stroke-width="1.5" display="none" pointer-events="none"/>`);
-      clipped.push(`<circle id="tp-focus-dot-20" cx="0" cy="0" r="4.5" fill="#fbbf24" stroke="#ffffff" stroke-width="1.5" display="none" pointer-events="none"/>`);
-      clipped.push(`<circle id="tp-focus-dot-10" cx="0" cy="0" r="4.5" fill="#34d399" stroke="#ffffff" stroke-width="1.5" display="none" pointer-events="none"/>`);
+      clipped.push(`<circle id="tp-focus-dot-actual" cx="0" cy="0" r="4.5" fill="${curColor}" stroke="#ffffff" stroke-width="1.5" display="none" pointer-events="none"/>`);
+      clipped.push(`<circle id="tp-focus-dot-20" cx="0" cy="0" r="4.5" fill="#22c55e" stroke="#ffffff" stroke-width="1.5" display="none" pointer-events="none"/>`);
+      clipped.push(`<circle id="tp-focus-dot-10" cx="0" cy="0" r="4.5" fill="#ef4444" stroke="#ffffff" stroke-width="1.5" display="none" pointer-events="none"/>`);
       clipped.push(`<g onmouseleave="hideTooltip()">${hitRects.join("")}</g>`);
 
       parts.push(`<g clip-path="url(#tp-plot-clip)">${clipped.join("")}</g>`);
@@ -3712,9 +3748,9 @@
 
       let out = [];
       out.push(`<rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" rx="4" fill="#0b1324" stroke="#1e293b"/>`);
-      if (pts20.length >= 2) out.push(`<polyline points="${pts20.join(' ')}" fill="none" stroke="rgba(251, 191, 36, 0.75)" stroke-width="1.5"/>`);
-      if (pts10.length >= 2) out.push(`<polyline points="${pts10.join(' ')}" fill="none" stroke="rgba(52, 211, 153, 0.85)" stroke-width="1.5"/>`);
-      if (ptsActual.length >= 2) out.push(`<polyline points="${ptsActual.join(' ')}" fill="none" stroke="rgba(56, 189, 248, 0.85)" stroke-width="1.5"/>`);
+      if (pts20.length >= 2) out.push(`<polyline points="${pts20.join(' ')}" fill="none" stroke="rgba(34, 197, 94, 0.8)" stroke-width="1.5"/>`);
+      if (pts10.length >= 2) out.push(`<polyline points="${pts10.join(' ')}" fill="none" stroke="rgba(239, 68, 68, 0.85)" stroke-width="1.5"/>`);
+      if (ptsActual.length >= 2) out.push(`<polyline points="${ptsActual.join(' ')}" fill="none" stroke="rgba(234, 179, 8, 0.9)" stroke-width="1.5"/>`);
 
       let prevYr = "";
       TIMELINE.forEach((w, i) => {
@@ -3759,9 +3795,9 @@
         ? `<span class="pill pill-blue" style="font-size:10.8px;padding:1px 7px;">Sampling: ${escHtml(cadenceStr)}</span>`
         : "";
       leg.innerHTML = [
-        `<span class="legend-item"><span style="display:inline-block;width:16px;height:0;border-top:2.5px solid #38bdf8;vertical-align:middle;margin-right:6px;"></span><strong>Actual ${escHtml(sym)} Price</strong></span>`,
-        `<span class="legend-item"><span style="display:inline-block;width:16px;height:0;border-top:2.5px solid #34d399;vertical-align:middle;margin-right:6px;"></span><strong>$10M Target Price (Safe Retirement Lower Bound)</strong></span>`,
-        `<span class="legend-item"><span style="display:inline-block;width:16px;height:0;border-top:2.5px solid #fbbf24;vertical-align:middle;margin-right:6px;"></span><strong>$20M Target Price (Upper Bound)</strong></span>`,
+        `<span class="legend-item"><span style="display:inline-block;width:20px;height:3px;border-radius:2px;background:linear-gradient(90deg, #ef4444, #eab308, #22c55e);vertical-align:middle;margin-right:6px;"></span><strong>Actual ${escHtml(sym)} Price (Red–Green Spectrum)</strong></span>`,
+        `<span class="legend-item"><span style="display:inline-block;width:16px;height:0;border-top:2.5px solid #ef4444;vertical-align:middle;margin-right:6px;"></span><strong>$10M Target Price (Safe Retirement Lower Bound)</strong></span>`,
+        `<span class="legend-item"><span style="display:inline-block;width:16px;height:0;border-top:2.5px solid #22c55e;vertical-align:middle;margin-right:6px;"></span><strong>$20M Target Price (Upper Bound)</strong></span>`,
         `<span class="legend-item muted" style="margin-left:auto;font-size:11.3px;display:inline-flex;align-items:center;gap:8px;">${cadenceBadge}<span>Dashed = Future Forecast w/ ${escHtml(taxNote)}</span></span>`,
       ].join("");
     }
@@ -3770,6 +3806,8 @@
       const s = window._tpSamples && window._tpSamples[idx];
       if (!s) return;
       const g = window._tpGeom && window._tpGeom[idx];
+      const refPx = s.actualPx > 0 ? s.actualPx : (Number(PAYLOAD.goog_live_price) || 0);
+      const specColor = targetPriceSpectrumColor(refPx, s.p10, s.p20);
       if (g) {
         const slotEl = document.getElementById("tp-focus-slot-bg");
         const lineEl = document.getElementById("tp-focus-line");
@@ -3790,6 +3828,7 @@
           if (g.yActual != null) {
             da.setAttribute("cx", g.cx.toFixed(2));
             da.setAttribute("cy", g.yActual.toFixed(2));
+            da.setAttribute("fill", specColor);
             da.setAttribute("display", "inline");
           } else {
             da.setAttribute("display", "none");
@@ -3812,7 +3851,6 @@
       const sym = PRIMARY_SYMBOL || "Equity";
       const badgeCls = s.isFuture ? "pill-green" : (s.kind === "TODAY" || s.kind === "OBSERVED" ? "pill-blue" : "pill-cyan");
       const badgeTxt = s.interpolated ? `${s.kind} • INTERP` : s.kind;
-      const refPx = s.actualPx > 0 ? s.actualPx : (Number(PAYLOAD.goog_live_price) || 0);
       const pctGap = targetPx => {
         if (targetPx == null || refPx <= 0) return "";
         const pct = ((targetPx - refPx) / refPx) * 100;
@@ -3830,15 +3868,15 @@
           <strong class="mono">${escHtml(s.iso)}</strong>
           <span class="pill ${badgeCls}">${escHtml(badgeTxt)}</span>
         </div>
-        <div style="display:flex;justify-content:space-between;gap:12px;margin:3px 0;color:#7dd3fc;">
+        <div style="display:flex;justify-content:space-between;gap:12px;margin:3px 0;color:${specColor};">
           <span>${s.isFuture ? "Current" : "Actual"} ${escHtml(sym)} Price:</span>
           <span class="mono"><strong>${refPx > 0 ? fmtUSD2(refPx) + "/sh" : "—"}</strong></span>
         </div>
-        <div style="display:flex;justify-content:space-between;gap:12px;margin:3px 0;color:#fbbf24;">
+        <div style="display:flex;justify-content:space-between;gap:12px;margin:3px 0;color:#4ade80;">
           <span>$20M Target (Upper):</span>
           <span class="mono"><strong>${s.p20 != null ? fmtUSD2(s.p20) + "/sh" : "N/A"}</strong>${pctGap(s.p20)}</span>
         </div>
-        <div style="display:flex;justify-content:space-between;gap:12px;margin:3px 0;color:#34d399;">
+        <div style="display:flex;justify-content:space-between;gap:12px;margin:3px 0;color:#f87171;">
           <span>$10M Target (Lower):</span>
           <span class="mono"><strong>${s.p10 != null ? fmtUSD2(s.p10) + "/sh" : "N/A"}</strong>${pctGap(s.p10)}</span>
         </div>
