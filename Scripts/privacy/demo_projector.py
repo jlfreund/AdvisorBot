@@ -86,7 +86,7 @@ _USD_KEYS = {
 }
 
 _QTY_KEYS = {
-    "quantity", "shares", "projRelShares",
+    "quantity", "shares", "projRelShares", "primProjRelShares",
     "totGrossShares", "totNetShares", "grossShares", "netShares",
     "goog_available_shares", "goog_vested_shares",
     "goog_vested_to_date_net_shares", "goog_vested_to_date_gross_shares",

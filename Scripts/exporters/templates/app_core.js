@@ -2403,6 +2403,28 @@
         });
       }
 
+      const tpYtdBtn = document.querySelector('[data-tp-preset="ytd"]');
+      if (tpYtdBtn) tpYtdBtn.textContent = `${curYr} YTD`;
+      const tpHistBtn = document.querySelector('[data-tp-preset="historical"]');
+      if (tpHistBtn) tpHistBtn.textContent = `Historical (${minYr}–Today)`;
+      const tpAllBtn = document.querySelector('[data-tp-preset="all"]');
+      if (tpAllBtn) tpAllBtn.textContent = minYr === maxYr ? `Full ${minYr}` : `Full ${minYr}–${maxYr}`;
+
+      const tpYWrap = document.getElementById("tp-year-btns");
+      if (tpYWrap && !tpYWrap.querySelector("[data-tp-year]")) {
+        years.forEach(yr => {
+          const b = document.createElement("button");
+          b.className = "btn btn-year";
+          b.dataset.tpYear = yr;
+          b.textContent = yr;
+          b.onclick = () => tpJumpToYear(yr);
+          tpYWrap.appendChild(b);
+        });
+      }
+      if (typeof updateTargetPricesHeaderSummary === "function") {
+        updateTargetPricesHeaderSummary();
+      }
+
       // Populate Stock Grants Releases year quick-jump buttons for active company
       rebuildRelYearJumpButtons();
       updatePortfolioForecastPresetUI();
@@ -2711,6 +2733,12 @@
       document.querySelectorAll("[data-tax]").forEach(b => b.classList.toggle("active", b.dataset.tax === mode));
       updateFutureKPI();
       renderChartAndNav();
+      if (typeof updateTargetPricesHeaderSummary === "function") {
+        updateTargetPricesHeaderSummary();
+      }
+      if (typeof tpExpanded !== "undefined" && tpExpanded && typeof renderTargetPricesChartAndNav === "function") {
+        renderTargetPricesChartAndNav();
+      }
       checkSaveDirtyState();
     }
 
@@ -3086,7 +3114,748 @@
         if (ringEl) ringEl.setAttribute("display", "none");
         if (dotEl) dotEl.setAttribute("display", "none");
       });
+      ["tp-focus-slot-bg", "tp-focus-line", "tp-focus-dot-actual", "tp-focus-dot-10", "tp-focus-dot-20"].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.setAttribute("display", "none");
+      });
     }
+
+    // =========================================================================
+    // GOOGLE TARGET PRICES ($10M LOWER BOUND / $20M UPPER BOUND)
+    // =========================================================================
+    const TARGET_PRICE_LOWER_USD = 10000000;
+    const TARGET_PRICE_UPPER_USD = 20000000;
+    const TP_MS_PER_DAY = 86400000;
+    let tpExpanded = false;
+    let tpViewStart = 0;
+    let tpViewEnd = Math.max(0, TIMELINE.length - 1);
+    let tpActivePreset = "all";
+    let tpActiveYearJump = null;
+
+    function parseIsoUtcMs(iso) {
+      if (!iso) return 0;
+      const parts = String(iso).split("-").map(Number);
+      if (parts.length !== 3 || parts.some(isNaN)) return 0;
+      return Date.UTC(parts[0], parts[1] - 1, parts[2]);
+    }
+
+    function formatUtcIso(ms) {
+      return new Date(ms).toISOString().slice(0, 10);
+    }
+
+    function formatUtcShortDate(ms, includeYear) {
+      const d = new Date(ms);
+      const mons = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+      const base = `${mons[d.getUTCMonth()]} ${String(d.getUTCDate()).padStart(2, "0")}`;
+      return includeYear ? `${base} '${String(d.getUTCFullYear()).slice(-2)}` : base;
+    }
+
+    function formatUtcMonthLabel(ms) {
+      const d = new Date(ms);
+      const mons = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+      return `${mons[d.getUTCMonth()]} '${String(d.getUTCFullYear()).slice(-2)}`;
+    }
+
+    function getTargetPriceLastActualIdx() {
+      for (let i = TIMELINE.length - 1; i >= 0; i--) {
+        if (TIMELINE[i] && TIMELINE[i].kind !== "FORECAST") return i;
+      }
+      return TODAY_IDX >= 0 ? TODAY_IDX : Math.max(0, TIMELINE.length - 1);
+    }
+
+    function lerpOpt(a, b, t) {
+      if (a == null && b == null) return null;
+      if (a == null) return b;
+      if (b == null) return a;
+      return a + (b - a) * t;
+    }
+
+    function buildAdaptiveSamples(allPts, iStart, iEnd, lastActualIdx, lerpPointFn) {
+      const visiblePts = allPts.slice(iStart, iEnd + 1);
+      if (!visiblePts.length) {
+        return { cadence: "weekly", cadenceLabel: "Weekly", samples: [], spanDays: 0, lastActualIdx };
+      }
+      const firstMs = visiblePts[0].ms;
+      const lastMs = visiblePts[visiblePts.length - 1].ms;
+      const spanDays = Math.max(1, Math.round((lastMs - firstMs) / TP_MS_PER_DAY));
+      const todayPt = allPts[lastActualIdx];
+      const todayMs = todayPt ? todayPt.ms : Infinity;
+
+      if (spanDays <= 45) {
+        const histPool = allPts.slice(0, lastActualIdx + 1);
+        const futPool = allPts.slice(Math.max(0, lastActualIdx));
+        const interpDay = dMs => {
+          const isHist = dMs <= todayMs || !futPool.length;
+          const pool = isHist ? histPool : futPool;
+          if (!pool.length) return null;
+          let b0 = pool[0], b1 = pool[pool.length - 1];
+          for (let j = 0; j < pool.length; j++) {
+            if (pool[j].ms <= dMs) b0 = pool[j];
+            if (pool[j].ms >= dMs) { b1 = pool[j]; break; }
+          }
+          const span = b1.ms - b0.ms;
+          const t = span > 0 ? Math.max(0, Math.min(1, (dMs - b0.ms) / span)) : 0;
+          if ((t === 0 && b0.ms === dMs)) return b0;
+          if ((t === 1 && b1.ms === dMs)) return b1;
+          return lerpPointFn(b0, b1, t, dMs, isHist, todayMs);
+        };
+
+        const dayDates = [];
+        for (let dMs = firstMs; dMs <= lastMs; dMs += TP_MS_PER_DAY) {
+          dayDates.push(dMs);
+        }
+        if (todayMs > firstMs && todayMs < lastMs && !dayDates.includes(todayMs)) {
+          dayDates.push(todayMs);
+          dayDates.sort((a, b) => a - b);
+        }
+        return { cadence: "daily", cadenceLabel: "Daily", samples: dayDates.map(interpDay).filter(Boolean), spanDays, lastActualIdx };
+      }
+
+      if (spanDays <= 420) {
+        return { cadence: "weekly", cadenceLabel: "Weekly", samples: visiblePts, spanDays, lastActualIdx };
+      }
+
+      const monthlySamples = [];
+      visiblePts.forEach((pt, localIdx) => {
+        const nextPt = visiblePts[localIdx + 1];
+        const ym = pt.iso.slice(0, 7);
+        const nextYm = nextPt ? nextPt.iso.slice(0, 7) : "";
+        const isEdge = localIdx === 0 || localIdx === visiblePts.length - 1;
+        const isMonthEnd = !nextPt || nextYm !== ym || nextPt.isFuture !== pt.isFuture;
+        if (isEdge || pt.isToday || isMonthEnd) {
+          if (!monthlySamples.length || monthlySamples[monthlySamples.length - 1].iso !== pt.iso) {
+            monthlySamples.push(pt);
+          }
+        }
+      });
+      return { cadence: "monthly", cadenceLabel: "Monthly", samples: monthlySamples, spanDays, lastActualIdx };
+    }
+
+    function targetPriceMetricsForBar(w, idx) {
+      if (!w) {
+        return { baseGoogSh: 0, effUnv: 0, effShares: 0, portfolioVal: 0, nonGoogVal: 0, actualPx: 0, p10: null, p20: null, isFuture: false, isTodayBar: false };
+      }
+      const lastActualIdx = getTargetPriceLastActualIdx();
+      const barIdx = (typeof idx === "number" && idx >= 0) ? idx : TIMELINE.indexOf(w);
+      const isFuture = barIdx >= 0 ? (barIdx > lastActualIdx && w.kind === "FORECAST") : (w.kind === "FORECAST");
+      const isTodayBar = barIdx >= 0 ? (barIdx === lastActualIdx) : Boolean(w.isToday);
+
+      if (!isFuture) {
+        // Historical & Today:
+        // (A) Actual dated stock price
+        const actualPx = Number(w.googPrice) || (isTodayBar ? (Number(PAYLOAD.goog_live_price) || 0) : 0);
+        // (B) Actual dated portfolio value
+        const portfolioVal = Number(w.vestedTotal) || 0;
+        let baseGoogSh = w.vested_shares != null ? Number(w.vested_shares) : null;
+        if (baseGoogSh == null || isNaN(baseGoogSh)) {
+          const gVal = Number((w.buckets && w.buckets.goog_combined) || 0);
+          baseGoogSh = actualPx > 0 ? (gVal / actualPx) : 0;
+        }
+        baseGoogSh = Math.max(0, baseGoogSh);
+        // (C) Target stock price that would make dated portfolio value equal $10M / $20M
+        const p10 = baseGoogSh > 0 ? Math.max(0, actualPx + (TARGET_PRICE_LOWER_USD - portfolioVal) / baseGoogSh) : null;
+        const p20 = baseGoogSh > 0 ? Math.max(0, actualPx + (TARGET_PRICE_UPPER_USD - portfolioVal) / baseGoogSh) : null;
+        const nonGoogVal = portfolioVal - baseGoogSh * actualPx;
+        return {
+          baseGoogSh,
+          effUnv: 0,
+          effShares: baseGoogSh,
+          portfolioVal,
+          nonGoogVal,
+          actualPx,
+          p10,
+          p20,
+          isFuture: false,
+          isTodayBar,
+        };
+      }
+
+      // Future forecast: keep Today's baseline flat (no market growth, no SSI, no burn),
+      // projecting only future unvested primary-equity share releases.
+      const anchorBar = TIMELINE[lastActualIdx] || w;
+      const anchorPx = Number(anchorBar.googPrice) || Number(PAYLOAD.goog_live_price) || 0;
+      const anchorVal = Number(anchorBar.vestedTotal) || 0;
+      let baseGoogSh = anchorBar.vested_shares != null ? Number(anchorBar.vested_shares) : null;
+      if (baseGoogSh == null || isNaN(baseGoogSh)) {
+        const gVal = Number((anchorBar.buckets && anchorBar.buckets.goog_combined) || 0);
+        baseGoogSh = anchorPx > 0 ? (gVal / anchorPx) : 0;
+      }
+      baseGoogSh = Math.max(0, baseGoogSh);
+      const nonGoogVal = anchorVal - baseGoogSh * anchorPx;
+      const rawUnv = w.primProjRelShares != null ? Number(w.primProjRelShares) : (Number(w.projRelShares) || 0);
+      const effUnv = Math.max(0, taxMode === "net" ? rawUnv * NET_RATE : rawUnv);
+      const effShares = baseGoogSh + effUnv;
+      const p10 = effShares > 0 ? Math.max(0, (TARGET_PRICE_LOWER_USD - nonGoogVal) / effShares) : null;
+      const p20 = effShares > 0 ? Math.max(0, (TARGET_PRICE_UPPER_USD - nonGoogVal) / effShares) : null;
+      return {
+        baseGoogSh,
+        effUnv,
+        effShares,
+        portfolioVal: anchorVal + effUnv * anchorPx,
+        nonGoogVal,
+        actualPx: anchorPx,
+        p10,
+        p20,
+        isFuture: true,
+        isTodayBar: false,
+      };
+    }
+
+    function fmtAxisStockPrice(v) {
+      if (v <= 0) return "$0";
+      if (v >= 1000000) return "$" + (v / 1e6).toFixed(1) + "M";
+      if (v >= 10000) return "$" + Math.round(v / 1000).toLocaleString("en-US") + "k";
+      return "$" + Math.round(v).toLocaleString("en-US");
+    }
+
+    function updateTargetPricesHeaderSummary() {
+      const subEl = document.getElementById("target-prices-collapsed-sub");
+      if (!subEl) return;
+      const lastActualIdx = getTargetPriceLastActualIdx();
+      const todayBar = TIMELINE[lastActualIdx] || TIMELINE[TIMELINE.length - 1];
+      const sym = PRIMARY_SYMBOL || "Equity";
+      if (!todayBar) {
+        subEl.textContent = `${sym} stock prices required for $10M (lower bound) and $20M (upper bound) portfolio value.`;
+        return;
+      }
+      const m = targetPriceMetricsForBar(todayBar, lastActualIdx);
+      if (m.p10 == null || m.p20 == null) {
+        subEl.textContent = `No vested ${sym} shares available to compute $10M / $20M target prices.`;
+        return;
+      }
+      const curPx = Number(PAYLOAD.goog_live_price) || m.actualPx || 0;
+      const curStr = curPx > 0 ? ` • Current ${sym}: ${fmtUSD2(curPx)}/sh` : "";
+      const endIdx = TIMELINE.length - 1;
+      const endBar = TIMELINE[endIdx];
+      const mEnd = endBar && endIdx > lastActualIdx ? targetPriceMetricsForBar(endBar, endIdx) : null;
+      const endStr = (mEnd && mEnd.p10 != null && mEnd.p20 != null && mEnd.effUnv > 0)
+        ? ` | ${endBar.yearLbl} (w/ unvested): $10M @ ${fmtUSD2(mEnd.p10)} • $20M @ ${fmtUSD2(mEnd.p20)}`
+        : "";
+      subEl.textContent = `Today: $10M @ ${fmtUSD2(m.p10)}/sh • $20M @ ${fmtUSD2(m.p20)}/sh${curStr}${endStr}`;
+    }
+
+    function clampTpViewport(s, e) {
+      return clampViewportGeneric(s, e, TIMELINE.length, MIN_VISIBLE_BARS);
+    }
+
+    function tpPresetRange(preset) {
+      let [s, e] = presetBounds(preset);
+      const lastActualIdx = getTargetPriceLastActualIdx();
+      if (preset !== "all" && TODAY_IDX >= 0 && e === TODAY_IDX && lastActualIdx > TODAY_IDX) {
+        e = lastActualIdx;
+      }
+      return clampTpViewport(s, e);
+    }
+
+    function tpApplyPreset(preset) {
+      tpActivePreset = preset;
+      tpActiveYearJump = null;
+      document.querySelectorAll("[data-tp-preset]").forEach(b => b.classList.toggle("active", b.dataset.tpPreset === preset));
+      document.querySelectorAll("[data-tp-year]").forEach(b => b.classList.remove("active"));
+      [tpViewStart, tpViewEnd] = tpPresetRange(preset);
+      renderTargetPricesChartAndNav();
+    }
+    window.tpApplyPreset = tpApplyPreset;
+
+    function tpJumpToYear(yr) {
+      tpActivePreset = null;
+      tpActiveYearJump = yr;
+      document.querySelectorAll("[data-tp-preset]").forEach(b => b.classList.remove("active"));
+      document.querySelectorAll("[data-tp-year]").forEach(b => b.classList.toggle("active", b.dataset.tpYear === yr));
+      const first = TIMELINE.findIndex(w => w.yearLbl === yr);
+      let last = -1;
+      for (let i = TIMELINE.length - 1; i >= 0; i--) {
+        if (TIMELINE[i].yearLbl === yr) { last = i; break; }
+      }
+      if (first >= 0 && last >= first) {
+        [tpViewStart, tpViewEnd] = clampTpViewport(first, last);
+        renderTargetPricesChartAndNav();
+      }
+    }
+    window.tpJumpToYear = tpJumpToYear;
+
+    function setTargetPricesDrawerExpanded(expanded) {
+      tpExpanded = Boolean(expanded);
+      const body = document.getElementById("target-prices-body");
+      const caret = document.getElementById("target-prices-caret");
+      const btn = document.getElementById("target-prices-toggle-btn");
+      if (body) body.style.display = tpExpanded ? "block" : "none";
+      if (caret) {
+        caret.style.transform = tpExpanded ? "rotate(90deg)" : "rotate(0deg)";
+        caret.style.color = tpExpanded ? "#38bdf8" : "#94a3b8";
+      }
+      if (btn) {
+        btn.setAttribute("aria-expanded", tpExpanded ? "true" : "false");
+        btn.title = tpExpanded ? "Click to collapse Google Target Prices" : "Click to expand Google Target Prices";
+      }
+      if (tpExpanded) {
+        if (tpActivePreset) {
+          [tpViewStart, tpViewEnd] = tpPresetRange(tpActivePreset);
+        } else {
+          [tpViewStart, tpViewEnd] = clampTpViewport(tpViewStart, tpViewEnd);
+        }
+        renderTargetPricesChartAndNav();
+      }
+    }
+    window.setTargetPricesDrawerExpanded = setTargetPricesDrawerExpanded;
+
+    function toggleTargetPricesDrawer() {
+      setTargetPricesDrawerExpanded(!tpExpanded);
+    }
+    window.toggleTargetPricesDrawer = toggleTargetPricesDrawer;
+
+    function buildTargetPriceSamples(iStart, iEnd) {
+      const lastActualIdx = getTargetPriceLastActualIdx();
+      const allPts = TIMELINE.map((w, idx) => {
+        const m = targetPriceMetricsForBar(w, idx);
+        const ms = parseIsoUtcMs(w.iso);
+        return {
+          globalIdx: idx,
+          iso: w.iso,
+          ms,
+          shortLbl: formatUtcShortDate(ms, true),
+          monthLbl: w.monthLbl || formatUtcMonthLabel(ms),
+          yearLbl: w.yearLbl || String(new Date(ms).getUTCFullYear()),
+          kind: w.kind,
+          isToday: idx === lastActualIdx,
+          isFuture: m.isFuture,
+          actualPx: m.actualPx,
+          portfolioVal: m.portfolioVal,
+          baseGoogSh: m.baseGoogSh,
+          effUnv: m.effUnv,
+          effShares: m.effShares,
+          nonGoogVal: m.nonGoogVal,
+          p10: m.p10,
+          p20: m.p20,
+          interpolated: false,
+        };
+      });
+
+      return buildAdaptiveSamples(allPts, iStart, iEnd, lastActualIdx, (b0, b1, t, dMs, isHist, todayMs) => ({
+        globalIdx: b0.globalIdx,
+        iso: formatUtcIso(dMs),
+        ms: dMs,
+        shortLbl: formatUtcShortDate(dMs, false),
+        monthLbl: formatUtcMonthLabel(dMs),
+        yearLbl: String(new Date(dMs).getUTCFullYear()),
+        kind: isHist ? (dMs === todayMs ? "TODAY" : (b0.kind === "OBSERVED" || b1.kind === "OBSERVED" ? "OBSERVED" : "BACKCAST")) : "FORECAST",
+        isToday: dMs === todayMs,
+        isFuture: !isHist,
+        actualPx: lerpOpt(b0.actualPx, b1.actualPx, t),
+        portfolioVal: lerpOpt(b0.portfolioVal, b1.portfolioVal, t),
+        baseGoogSh: lerpOpt(b0.baseGoogSh, b1.baseGoogSh, t),
+        effUnv: lerpOpt(b0.effUnv, b1.effUnv, t),
+        effShares: lerpOpt(b0.effShares, b1.effShares, t),
+        nonGoogVal: lerpOpt(b0.nonGoogVal, b1.nonGoogVal, t),
+        p10: lerpOpt(b0.p10, b1.p10, t),
+        p20: lerpOpt(b0.p20, b1.p20, t),
+        interpolated: true,
+      }));
+    }
+
+    function tightTargetPriceAxisMax(rawMax, steps = 5) {
+      if (rawMax <= 0) return 500;
+      const padded = rawMax * 1.04;
+      const roughStep = padded / steps;
+      const mag = Math.pow(10, Math.floor(Math.log10(roughStep)));
+      const norm = roughStep / mag;
+      const candidates = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
+      const niceNorm = candidates.find(c => norm <= c) || 10;
+      return niceNorm * mag * steps;
+    }
+
+    function renderTargetPricesChartAndNav() {
+      const svg = document.getElementById("tp-svg");
+      if (!svg) return;
+      if (!TIMELINE.length) {
+        svg.innerHTML = `<text x="580" y="160" fill="#94a3b8" text-anchor="middle" font-size="14">No timeline bars in database.</text>`;
+        return;
+      }
+
+      const iStart = Math.max(0, Math.floor(tpViewStart));
+      const iEnd = Math.min(TIMELINE.length - 1, Math.ceil(tpViewEnd));
+      const built = buildTargetPriceSamples(iStart, iEnd);
+      const samples = built.samples;
+      const lastActualIdx = built.lastActualIdx;
+      window._tpCadence = built.cadenceLabel;
+      window._tpSampleCount = samples.length;
+      window._tpSamples = samples;
+
+      const W = 1160, H = 320, padL = 76, padR = 22, padT = 22, padB = 42;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+      const axisY = padT + plotH;
+
+      const todayBar = TIMELINE[lastActualIdx];
+      const curPx = Number(PAYLOAD.goog_live_price) || Number(todayBar && todayBar.googPrice) || 0;
+      let maxP = curPx > 0 ? curPx * 1.05 : 0;
+      let validCount = 0;
+      samples.forEach(s => {
+        if (s.p20 != null && Number.isFinite(s.p20)) {
+          validCount++;
+          if (s.p20 > maxP) maxP = s.p20;
+        }
+        if (s.p10 != null && Number.isFinite(s.p10) && s.p10 > maxP) maxP = s.p10;
+        if (!s.isFuture && s.actualPx > 0 && s.actualPx > maxP) maxP = s.actualPx;
+      });
+
+      if (!samples.length || validCount === 0) {
+        svg.innerHTML = `<text x="580" y="160" fill="#94a3b8" text-anchor="middle" font-size="14">No primary equity shares found in this window to compute $10M / $20M target prices.</text>`;
+        renderTargetPricesNavigator();
+        renderTargetPricesLegend();
+        return;
+      }
+
+      const yMax = tightTargetPriceAxisMax(maxP > 0 ? maxP : 1000, 5);
+      const yFromP = p => padT + plotH - (Math.max(0, Math.min(yMax, p)) / yMax) * plotH;
+
+      const minMs = samples[0].ms;
+      const maxMs = samples[samples.length - 1].ms;
+      const spanMs = Math.max(TP_MS_PER_DAY, maxMs - minMs);
+      const xFromMs = ms => samples.length === 1
+        ? (padL + plotW * 0.5)
+        : (padL + ((ms - minMs) / spanMs) * plotW);
+
+      let parts = [];
+      parts.push(`<defs><clipPath id="tp-plot-clip"><rect x="${padL}" y="0" width="${plotW}" height="${H}"></rect></clipPath></defs>`);
+
+      const ySteps = 5;
+      for (let s = 0; s <= ySteps; s++) {
+        const v = (yMax / ySteps) * s;
+        const y = padT + plotH - (v / yMax) * plotH;
+        parts.push(`<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="${s === 0 ? '#334155' : '#1e293b'}" stroke-width="1"/>`);
+        parts.push(`<text x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="#cbd5e1" font-size="11.5" font-family="ui-monospace, monospace">${escHtml(fmtAxisStockPrice(v))}</text>`);
+      }
+
+      let clipped = [];
+      clipped.push(`<rect id="tp-focus-slot-bg" x="0" y="${padT}" width="0" height="${plotH}" fill="rgba(56, 189, 248, 0.08)" display="none" pointer-events="none"/>`);
+
+      window._tpGeom = [];
+      const xs = samples.map(s => xFromMs(s.ms));
+      const todayMs = todayBar ? parseIsoUtcMs(todayBar.iso) : -1;
+      const todayX = (todayMs >= minMs && todayMs <= maxMs) ? xFromMs(todayMs) : null;
+
+      const histActualPts = [];
+      const hist10Pts = [], fut10Pts = [];
+      const hist20Pts = [], fut20Pts = [];
+      const histActualCoords = [];
+      const hist10Coords = [], fut10Coords = [];
+      const hist20Coords = [], fut20Coords = [];
+      let hitRects = [];
+
+      // Year boundary ticks along true calendar Jan 1 boundaries
+      const startYr = new Date(minMs).getUTCFullYear();
+      const endYr = new Date(maxMs).getUTCFullYear();
+      for (let yr = startYr + 1; yr <= endYr; yr++) {
+        const yrMs = Date.UTC(yr, 0, 1);
+        if (yrMs >= minMs && yrMs <= maxMs) {
+          const tickX = xFromMs(yrMs);
+          clipped.push(`<line x1="${tickX.toFixed(2)}" y1="${padT}" x2="${tickX.toFixed(2)}" y2="${axisY + 8}" stroke="rgba(148,163,184,0.22)" stroke-width="1" pointer-events="none"/>`);
+          clipped.push(`<line x1="${tickX.toFixed(2)}" y1="${(axisY - 6).toFixed(1)}" x2="${tickX.toFixed(2)}" y2="${(axisY + 10).toFixed(1)}" stroke="#e2e8f0" stroke-width="2" stroke-linecap="round" pointer-events="none"/>`);
+        }
+      }
+
+      let lastLabelX = -1e9;
+      samples.forEach((s, sIdx) => {
+        const cx = xs[sIdx];
+        const prevX = sIdx > 0 ? xs[sIdx - 1] : padL;
+        const nextX = sIdx < samples.length - 1 ? xs[sIdx + 1] : (W - padR);
+        const leftX = sIdx === 0 ? padL : (prevX + cx) * 0.5;
+        const rightX = sIdx === samples.length - 1 ? (W - padR) : (cx + nextX) * 0.5;
+        const slotW = Math.max(1, rightX - leftX);
+
+        const yActual = (!s.isFuture && s.actualPx > 0) ? yFromP(s.actualPx) : null;
+        const y10 = s.p10 != null ? yFromP(s.p10) : null;
+        const y20 = s.p20 != null ? yFromP(s.p20) : null;
+        window._tpGeom[sIdx] = { slotX: leftX, slotW, cx, yActual, y10, y20 };
+
+        if (yActual != null) {
+          const pt = `${cx.toFixed(2)},${yActual.toFixed(2)}`;
+          histActualPts.push(pt);
+          histActualCoords.push([cx, yActual]);
+        }
+        if (y10 != null) {
+          const pt = `${cx.toFixed(2)},${y10.toFixed(2)}`;
+          if (s.isFuture) {
+            fut10Pts.push(pt);
+            fut10Coords.push([cx, y10]);
+          } else {
+            hist10Pts.push(pt);
+            hist10Coords.push([cx, y10]);
+            if (s.isToday) fut10Pts.push(pt);
+          }
+        }
+        if (y20 != null) {
+          const pt = `${cx.toFixed(2)},${y20.toFixed(2)}`;
+          if (s.isFuture) {
+            fut20Pts.push(pt);
+            fut20Coords.push([cx, y20]);
+          } else {
+            hist20Pts.push(pt);
+            hist20Coords.push([cx, y20]);
+            if (s.isToday) fut20Pts.push(pt);
+          }
+        }
+
+        if (cx >= padL + 24 && cx <= W - padR - 24 && (cx - lastLabelX) >= 84) {
+          const lbl = built.cadence === "monthly" ? s.monthLbl : formatUtcShortDate(s.ms, built.cadence === "weekly" && built.spanDays > 160);
+          clipped.push(`<text x="${cx.toFixed(1)}" y="${H - 14}" text-anchor="middle" fill="#cbd5e1" font-weight="500" font-size="11.5" font-family="ui-monospace, monospace" pointer-events="none">${escHtml(lbl)}</text>`);
+          lastLabelX = cx;
+        }
+
+        hitRects.push(`<rect x="${leftX.toFixed(2)}" y="0" width="${slotW.toFixed(2)}" height="${H}" fill="transparent" onmousemove="showTargetPriceTooltip(event, ${sIdx})"/>`);
+      });
+
+      // Reference dotted line at Today's live equity price extending forward (or across future-only viewports)
+      if (curPx > 0 && curPx <= yMax) {
+        const curY = yFromP(curPx);
+        const refStartX = todayX !== null ? todayX : (samples[0].isFuture ? padL : null);
+        if (refStartX !== null && refStartX < W - padR) {
+          clipped.push(`<line x1="${refStartX.toFixed(1)}" y1="${curY.toFixed(1)}" x2="${W - padR}" y2="${curY.toFixed(1)}" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="3,4" opacity="0.78" pointer-events="none"/>`);
+        }
+        const symLbl = PRIMARY_SYMBOL || "Equity";
+        const curTxt = `Current ${symLbl}: ${fmtUSD2(curPx)}`;
+        const curW = Math.max(126, Math.ceil(curTxt.length * 6.4 + 14));
+        const curYBox = Math.max(padT + 2, curY - 21);
+        clipped.push(`<rect x="${(W - padR - curW - 4).toFixed(1)}" y="${curYBox.toFixed(1)}" width="${curW}" height="17" rx="4" fill="rgba(15, 23, 42, 0.92)" stroke="#38bdf8" stroke-width="0.9" pointer-events="none"/>`);
+        clipped.push(`<text x="${(W - padR - curW / 2 - 4).toFixed(1)}" y="${(curYBox + 12).toFixed(1)}" text-anchor="middle" fill="#7dd3fc" font-size="10" font-weight="700" font-family="ui-monospace, monospace" pointer-events="none">${escHtml(curTxt)}</text>`);
+      }
+
+      if (todayX !== null && todayX >= padL && todayX <= W - padR) {
+        clipped.push(`<line x1="${todayX.toFixed(1)}" y1="${padT}" x2="${todayX.toFixed(1)}" y2="${axisY}" stroke="#38bdf8" stroke-width="1.3" stroke-dasharray="4,3" opacity="0.85" pointer-events="none"/>`);
+        const tagX = Math.min(W - padR - 52, Math.max(padL + 2, todayX - 26));
+        clipped.push(`<rect x="${tagX.toFixed(1)}" y="${padT + 2}" width="52" height="17" rx="4" fill="#0f172a" stroke="#38bdf8" stroke-width="1" pointer-events="none"/>`);
+        clipped.push(`<text x="${(tagX + 26).toFixed(1)}" y="${padT + 14}" text-anchor="middle" fill="#7dd3fc" font-size="10" font-weight="700" pointer-events="none">TODAY</text>`);
+      }
+
+      const showMarkers = samples.length <= 85;
+      const drawSimpleLine = (histPts, futPts, histCoords, futCoords, color) => {
+        if (histPts.length >= 2) {
+          clipped.push(`<polyline points="${histPts.join(' ')}" fill="none" stroke="${color}" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" pointer-events="none"/>`);
+        } else if (histPts.length === 1) {
+          const [hx, hy] = histPts[0].split(",");
+          clipped.push(`<circle cx="${hx}" cy="${hy}" r="3" fill="${color}" pointer-events="none"/>`);
+        }
+        if (futPts.length >= 2) {
+          clipped.push(`<polyline points="${futPts.join(' ')}" fill="none" stroke="${color}" stroke-width="2.1" stroke-dasharray="5,4" stroke-linejoin="round" stroke-linecap="round" pointer-events="none"/>`);
+        }
+        if (showMarkers) {
+          histCoords.forEach(([x, y]) => {
+            clipped.push(`<circle cx="${x.toFixed(2)}" cy="${y.toFixed(2)}" r="2.2" fill="${color}" pointer-events="none"/>`);
+          });
+          futCoords.forEach(([x, y]) => {
+            clipped.push(`<circle cx="${x.toFixed(2)}" cy="${y.toFixed(2)}" r="2" fill="#0f172a" stroke="${color}" stroke-width="1.3" pointer-events="none"/>`);
+          });
+        }
+      };
+
+      // Clean simple line series: $20M Target (Amber), $10M Target (Emerald), Actual Historical Price (Sky Blue)
+      drawSimpleLine(hist20Pts, fut20Pts, hist20Coords, fut20Coords, "#fbbf24");
+      drawSimpleLine(hist10Pts, fut10Pts, hist10Coords, fut10Coords, "#34d399");
+      drawSimpleLine(histActualPts, [], histActualCoords, [], "#38bdf8");
+
+      clipped.push(`<line id="tp-focus-line" x1="0" y1="${padT}" x2="0" y2="${axisY}" stroke="#94a3b8" stroke-width="1" stroke-dasharray="3,3" display="none" pointer-events="none"/>`);
+      clipped.push(`<circle id="tp-focus-dot-actual" cx="0" cy="0" r="4.5" fill="#38bdf8" stroke="#ffffff" stroke-width="1.5" display="none" pointer-events="none"/>`);
+      clipped.push(`<circle id="tp-focus-dot-20" cx="0" cy="0" r="4.5" fill="#fbbf24" stroke="#ffffff" stroke-width="1.5" display="none" pointer-events="none"/>`);
+      clipped.push(`<circle id="tp-focus-dot-10" cx="0" cy="0" r="4.5" fill="#34d399" stroke="#ffffff" stroke-width="1.5" display="none" pointer-events="none"/>`);
+      clipped.push(`<g onmouseleave="hideTooltip()">${hitRects.join("")}</g>`);
+
+      parts.push(`<g clip-path="url(#tp-plot-clip)">${clipped.join("")}</g>`);
+      svg.innerHTML = parts.join("");
+
+      renderTargetPricesNavigator();
+      renderTargetPricesLegend();
+    }
+
+    function renderTargetPricesNavigator() {
+      const nav = document.getElementById("tp-nav-svg");
+      const totalN = TIMELINE.length;
+      if (!nav || !totalN) return;
+
+      const { W, H, padL, padR, padT, padB } = NAV_GEOM;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+
+      const ms = TIMELINE.map((w, i) => targetPriceMetricsForBar(w, i));
+      let maxAll = 1;
+      ms.forEach(m => {
+        if (m.p20 != null && m.p20 > maxAll) maxAll = m.p20;
+        if (!m.isFuture && m.actualPx > maxAll) maxAll = m.actualPx;
+      });
+
+      const xFromIdx = idx => padL + (idx / Math.max(1, totalN - 1)) * plotW;
+      const ptsActual = [];
+      const pts10 = [];
+      const pts20 = [];
+      TIMELINE.forEach((_w, i) => {
+        const m = ms[i];
+        const x = xFromIdx(i);
+        if (!m.isFuture && m.actualPx > 0) {
+          const yA = padT + plotH - (m.actualPx / (maxAll * 1.05)) * plotH;
+          ptsActual.push(`${x.toFixed(1)},${yA.toFixed(1)}`);
+        }
+        if (m.p10 != null) {
+          const y10 = padT + plotH - (m.p10 / (maxAll * 1.05)) * plotH;
+          pts10.push(`${x.toFixed(1)},${y10.toFixed(1)}`);
+        }
+        if (m.p20 != null) {
+          const y20 = padT + plotH - (m.p20 / (maxAll * 1.05)) * plotH;
+          pts20.push(`${x.toFixed(1)},${y20.toFixed(1)}`);
+        }
+      });
+
+      const winX1 = xFromIdx(tpViewStart);
+      const winX2 = xFromIdx(tpViewEnd);
+      const winW = Math.max(8, winX2 - winX1);
+      const todayNavIdx = getTargetPriceLastActualIdx();
+      const todayNavX = xFromIdx(todayNavIdx);
+
+      let out = [];
+      out.push(`<rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" rx="4" fill="#0b1324" stroke="#1e293b"/>`);
+      if (pts20.length >= 2) out.push(`<polyline points="${pts20.join(' ')}" fill="none" stroke="rgba(251, 191, 36, 0.75)" stroke-width="1.5"/>`);
+      if (pts10.length >= 2) out.push(`<polyline points="${pts10.join(' ')}" fill="none" stroke="rgba(52, 211, 153, 0.85)" stroke-width="1.5"/>`);
+      if (ptsActual.length >= 2) out.push(`<polyline points="${ptsActual.join(' ')}" fill="none" stroke="rgba(56, 189, 248, 0.85)" stroke-width="1.5"/>`);
+
+      let prevYr = "";
+      TIMELINE.forEach((w, i) => {
+        if (w.yearLbl !== prevYr) {
+          prevYr = w.yearLbl;
+          const x = xFromIdx(i);
+          out.push(`<line x1="${x.toFixed(1)}" y1="${padT}" x2="${x.toFixed(1)}" y2="${padT + plotH}" stroke="rgba(148,163,184,0.45)" stroke-width="1.2"/>`);
+          out.push(`<text x="${(x + 5).toFixed(1)}" y="${H - 5}" fill="#f1f5f9" font-size="12" font-weight="700" font-family="ui-monospace, monospace">${w.yearLbl}</text>`);
+        }
+      });
+
+      if (todayNavIdx >= 0) {
+        out.push(`<line x1="${todayNavX.toFixed(1)}" y1="${padT}" x2="${todayNavX.toFixed(1)}" y2="${padT + plotH}" stroke="#38bdf8" stroke-width="1.8" stroke-dasharray="2,2"/>`);
+      }
+
+      out.push(`<rect x="${padL}" y="${padT}" width="${Math.max(0, winX1 - padL).toFixed(1)}" height="${plotH}" fill="rgba(2, 6, 23, 0.58)" style="cursor:pointer;" data-tp-nav-action="jump"/>`);
+      out.push(`<rect x="${(winX1 + winW).toFixed(1)}" y="${padT}" width="${Math.max(0, padL + plotW - (winX1 + winW)).toFixed(1)}" height="${plotH}" fill="rgba(2, 6, 23, 0.58)" style="cursor:pointer;" data-tp-nav-action="jump"/>`);
+
+      out.push(`<rect x="${winX1.toFixed(1)}" y="${padT}" width="${winW.toFixed(1)}" height="${plotH}" fill="rgba(56, 189, 248, 0.16)" stroke="#38bdf8" stroke-width="1.4" style="cursor:grab;" data-tp-nav-action="move"/>`);
+      out.push(`<rect x="${(winX1 - 4).toFixed(1)}" y="${padT + 6}" width="8" height="${plotH - 12}" rx="3" fill="#7dd3fc" style="cursor:ew-resize;" data-tp-nav-action="left"/>`);
+      out.push(`<rect x="${(winX1 + winW - 4).toFixed(1)}" y="${padT + 6}" width="8" height="${plotH - 12}" rx="3" fill="#7dd3fc" style="cursor:ew-resize;" data-tp-nav-action="right"/>`);
+
+      nav.innerHTML = out.join("");
+
+      const sIdx = Math.max(0, Math.floor(tpViewStart));
+      const eIdx = Math.min(totalN - 1, Math.ceil(tpViewEnd));
+      const rngEl = document.getElementById("tp-nav-range-text");
+      if (rngEl) rngEl.textContent = `${TIMELINE[sIdx].iso} → ${TIMELINE[eIdx].iso}`;
+    }
+
+    function renderTargetPricesLegend() {
+      const leg = document.getElementById("tp-chart-legend");
+      if (!leg) return;
+      const sym = PRIMARY_SYMBOL || "Equity";
+      const taxNote = taxMode === "net"
+        ? `After-Tax Net Unvested (${(NET_RATE * 100).toFixed(1)}%)`
+        : "Pre-Tax Gross Unvested (100%)";
+      const cadenceStr = window._tpCadence
+        ? `${window._tpCadence}${window._tpSampleCount ? ` (${window._tpSampleCount} pts)` : ""}`
+        : "";
+      const cadenceBadge = cadenceStr
+        ? `<span class="pill pill-blue" style="font-size:10.8px;padding:1px 7px;">Sampling: ${escHtml(cadenceStr)}</span>`
+        : "";
+      leg.innerHTML = [
+        `<span class="legend-item"><span style="display:inline-block;width:16px;height:0;border-top:2.5px solid #38bdf8;vertical-align:middle;margin-right:6px;"></span><strong>Actual ${escHtml(sym)} Price</strong></span>`,
+        `<span class="legend-item"><span style="display:inline-block;width:16px;height:0;border-top:2.5px solid #34d399;vertical-align:middle;margin-right:6px;"></span><strong>$10M Target Price (Safe Retirement Lower Bound)</strong></span>`,
+        `<span class="legend-item"><span style="display:inline-block;width:16px;height:0;border-top:2.5px solid #fbbf24;vertical-align:middle;margin-right:6px;"></span><strong>$20M Target Price (Upper Bound)</strong></span>`,
+        `<span class="legend-item muted" style="margin-left:auto;font-size:11.3px;display:inline-flex;align-items:center;gap:8px;">${cadenceBadge}<span>Dashed = Future Forecast w/ ${escHtml(taxNote)}</span></span>`,
+      ].join("");
+    }
+
+    function showTargetPriceTooltip(evt, idx) {
+      const s = window._tpSamples && window._tpSamples[idx];
+      if (!s) return;
+      const g = window._tpGeom && window._tpGeom[idx];
+      if (g) {
+        const slotEl = document.getElementById("tp-focus-slot-bg");
+        const lineEl = document.getElementById("tp-focus-line");
+        const da = document.getElementById("tp-focus-dot-actual");
+        const d10 = document.getElementById("tp-focus-dot-10");
+        const d20 = document.getElementById("tp-focus-dot-20");
+        if (slotEl) {
+          slotEl.setAttribute("x", g.slotX.toFixed(2));
+          slotEl.setAttribute("width", g.slotW.toFixed(2));
+          slotEl.setAttribute("display", "inline");
+        }
+        if (lineEl) {
+          lineEl.setAttribute("x1", g.cx.toFixed(2));
+          lineEl.setAttribute("x2", g.cx.toFixed(2));
+          lineEl.setAttribute("display", "inline");
+        }
+        if (da) {
+          if (g.yActual != null) {
+            da.setAttribute("cx", g.cx.toFixed(2));
+            da.setAttribute("cy", g.yActual.toFixed(2));
+            da.setAttribute("display", "inline");
+          } else {
+            da.setAttribute("display", "none");
+          }
+        }
+        if (d10 && g.y10 != null) {
+          d10.setAttribute("cx", g.cx.toFixed(2));
+          d10.setAttribute("cy", g.y10.toFixed(2));
+          d10.setAttribute("display", "inline");
+        }
+        if (d20 && g.y20 != null) {
+          d20.setAttribute("cx", g.cx.toFixed(2));
+          d20.setAttribute("cy", g.y20.toFixed(2));
+          d20.setAttribute("display", "inline");
+        }
+      }
+
+      const tip = document.getElementById("chart-tooltip");
+      if (!tip) return;
+      const sym = PRIMARY_SYMBOL || "Equity";
+      const badgeCls = s.isFuture ? "pill-green" : (s.kind === "TODAY" || s.kind === "OBSERVED" ? "pill-blue" : "pill-cyan");
+      const badgeTxt = s.interpolated ? `${s.kind} • INTERP` : s.kind;
+      const refPx = s.actualPx > 0 ? s.actualPx : (Number(PAYLOAD.goog_live_price) || 0);
+      const pctGap = targetPx => {
+        if (targetPx == null || refPx <= 0) return "";
+        const pct = ((targetPx - refPx) / refPx) * 100;
+        const sign = pct >= 0 ? "+" : "";
+        return ` <span class="muted">(${sign}${pct.toFixed(1)}% vs ${s.isFuture ? "today" : "actual"})</span>`;
+      };
+      const shFmt = v => Number(v || 0).toLocaleString("en-US", { maximumFractionDigits: 1 });
+      const shDetail = s.effUnv > 0
+        ? `${shFmt(s.effShares)} sh <span class="muted">(${shFmt(s.baseGoogSh)} vested + ${shFmt(s.effUnv)} ${taxMode} unvested)</span>`
+        : `${shFmt(s.effShares)} sh vested`;
+      const valLabel = s.isFuture ? `Baseline Value (@ Today's ${sym})` : "Portfolio Value";
+
+      tip.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:5px;">
+          <strong class="mono">${escHtml(s.iso)}</strong>
+          <span class="pill ${badgeCls}">${escHtml(badgeTxt)}</span>
+        </div>
+        <div style="display:flex;justify-content:space-between;gap:12px;margin:3px 0;color:#7dd3fc;">
+          <span>${s.isFuture ? "Current" : "Actual"} ${escHtml(sym)} Price:</span>
+          <span class="mono"><strong>${refPx > 0 ? fmtUSD2(refPx) + "/sh" : "—"}</strong></span>
+        </div>
+        <div style="display:flex;justify-content:space-between;gap:12px;margin:3px 0;color:#fbbf24;">
+          <span>$20M Target (Upper):</span>
+          <span class="mono"><strong>${s.p20 != null ? fmtUSD2(s.p20) + "/sh" : "N/A"}</strong>${pctGap(s.p20)}</span>
+        </div>
+        <div style="display:flex;justify-content:space-between;gap:12px;margin:3px 0;color:#34d399;">
+          <span>$10M Target (Lower):</span>
+          <span class="mono"><strong>${s.p10 != null ? fmtUSD2(s.p10) + "/sh" : "N/A"}</strong>${pctGap(s.p10)}</span>
+        </div>
+        <div style="border-top:1px solid #26334d;margin-top:6px;padding-top:5px;font-size:11.3px;">
+          <div style="display:flex;justify-content:space-between;gap:12px;margin:2px 0;">
+            <span class="muted">${escHtml(valLabel)}:</span>
+            <span class="mono">${fmtUSD0(s.portfolioVal)}</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;gap:12px;margin:2px 0;">
+            <span class="muted">Effective ${escHtml(sym)} Shares:</span>
+            <span class="mono">${shDetail}</span>
+          </div>
+        </div>
+      `;
+      placeFloatingBoxAwayFromPointer(tip, evt.clientX, evt.clientY);
+    }
+    window.showTargetPriceTooltip = showTargetPriceTooltip;
 
     // =========================================================================
     // STOCK VESTING SCREEN: RELEASES CHART & TABLES

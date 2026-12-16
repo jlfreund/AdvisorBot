@@ -193,3 +193,68 @@ def test_rendered_page__includes_collapsible_settings_sections(rendered):
     assert "data-proj-collapse-toggle" in html
     assert "syncPortfolioCollapsibleHeaders" in html
     assert "syncFamilyCollapsibleHeaders" in html
+
+
+@pytest.mark.portfolio("p2_equity_comp_rsu")
+@pytest.mark.feature("render")
+def test_rendered_page__includes_google_target_prices_panel_and_flat_future_non_primary(rendered, tmp_path_factory):
+    """Target Prices panel renders with unvested-share future timeline fields and flat non-primary value."""
+    from datetime import date, timedelta
+    from exporters.view_model import build_report_payload
+    from tests.support import env
+    from valuation.engine import build_and_store_timeline
+
+    _path, html = rendered
+    for marker in (
+        "target-prices-panel",
+        "Google Target Prices",
+        "tp-svg",
+        "tp-nav-svg",
+        "tpApplyPreset",
+        "toggleTargetPricesDrawer",
+        "targetPriceMetricsForBar",
+    ):
+        assert marker in html, f"missing Google Target Prices UI marker {marker}"
+
+    slug = "p2_equity_comp_rsu"
+    target = tmp_path_factory.mktemp("tp-timeline")
+    roots.assemble_root(target, [slug])
+    with env.pointed_at(target):
+        pipeline_support.ingest_fixture(slug)
+        cfg = pipeline_support.load_cfg(slug)
+        today_dt = date.fromisoformat(roots.spec_as_of(slug))
+        with pipeline_support.open_db(slug) as db:
+            pipeline_support.seed_market_prices(db, slug)
+            build_and_store_timeline(
+                db=db,
+                cfg=cfg,
+                start_date=today_dt - timedelta(days=90),
+                today_date=today_dt,
+                forecast_end_date=today_dt + timedelta(days=730),
+                force_price_sync=False,
+            )
+            payload = build_report_payload(db=db, cfg=cfg, today_date=today_dt)
+
+    timeline = payload.get("timeline") or []
+    assert timeline, "expected non-empty timeline"
+    today_iso = payload["today_iso"]
+    today_bars = [w for w in timeline if w.get("isToday") or w.get("iso") == today_iso]
+    future_bars = [w for w in timeline if w.get("iso", "") > today_iso and w.get("kind") == "FORECAST"]
+    assert today_bars and future_bars
+
+    today_bar = today_bars[0]
+    for w in timeline:
+        assert "vested_shares" in w
+        assert "nonGoogVal" in w
+        assert "googPrice" in w
+        assert "primProjRelShares" in w
+
+    # Future bars keep vested_shares and nonGoogVal constant at Today's values (no growth/SSI/burn)
+    # while cumulative unvested shares increase monotonically across vesting events.
+    prev_unv = 0.0
+    for fb in future_bars:
+        assert fb["vested_shares"] == pytest.approx(today_bar["vested_shares"])
+        assert fb["nonGoogVal"] == pytest.approx(today_bar["nonGoogVal"])
+        assert fb["primProjRelShares"] >= prev_unv
+        prev_unv = fb["primProjRelShares"]
+    assert prev_unv > 0.0

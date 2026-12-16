@@ -1062,7 +1062,7 @@
     function bindUITooltips() {
       const uiTip = document.getElementById("ui-tooltip");
       const chartTip = document.getElementById("chart-tooltip");
-      const timelineSvgSel = "#weekly-svg, #releases-svg, #sim-svg, #ssn-svg";
+      const timelineSvgSel = "#weekly-svg, #tp-svg, #releases-svg, #sim-svg, #ssn-svg";
       let activeTipEl = null;
 
       function hideAllTooltips() {
@@ -1194,6 +1194,24 @@
           },
           onDblClick: () => resetZoom(),
           render: () => renderChartAndNav(),
+        },
+        {
+          svgId: "tp-svg",
+          navId: "tp-nav-svg",
+          navActionAttr: "data-tp-nav-action",
+          minBars: MIN_VISIBLE_BARS,
+          getLen: () => TIMELINE.length,
+          getRange: () => [tpViewStart, tpViewEnd],
+          setRange: (s, e) => { tpViewStart = s; tpViewEnd = e; },
+          clamp: clampTpViewport,
+          onClearPresets: () => {
+            tpActivePreset = null;
+            tpActiveYearJump = null;
+            document.querySelectorAll("[data-tp-preset]").forEach(b => b.classList.remove("active"));
+            document.querySelectorAll("[data-tp-year]").forEach(b => b.classList.remove("active"));
+          },
+          onDblClick: () => tpApplyPreset(tpActivePreset || "all"),
+          render: () => renderTargetPricesChartAndNav(),
         },
         {
           svgId: "releases-svg",
@@ -3220,6 +3238,7 @@
       TIMELINE.forEach(w => {
         if (w.isToday || w.kind === "TODAY" || w.kind === "FORECAST") {
           w.vestedTotal = Math.round((w.vestedTotal + dAllGoogVal) * 100) / 100;
+          w.googPrice = newPx;
           if (w.projRelShares > 0) {
             w.projRelGross = Math.round(w.projRelShares * newPx * 100) / 100;
           }
@@ -3391,6 +3410,12 @@
       // 6. Re-render all views
       initHeaderAndKPIs();
       renderChartAndNav();
+      if (typeof updateTargetPricesHeaderSummary === "function") {
+        updateTargetPricesHeaderSummary();
+      }
+      if (typeof tpExpanded !== "undefined" && tpExpanded && typeof renderTargetPricesChartAndNav === "function") {
+        renderTargetPricesChartAndNav();
+      }
       renderHoldingsTable();
       renderHoldingsPie();
       renderRelChartAndNav();

@@ -30,6 +30,7 @@ from ingest.account_masking import resolve_target_account_id
 from advisorbot_server import list_saves_payload, load_global_preferences
 from settings import MUNI_EQUILIBRIUM_RETURN_PCT, RISK_CLASSES, infer_risk_class
 from valuation.engine import _load_portfolio_state, evaluate_portfolio_at_date, load_price_book
+from valuation.models import resolve_scrapeable_quantity, value_scrapeable_holding
 from valuation.forecast_enricher import (
     EVIDENCE_VERSION, MIN_HISTORY_DAYS_FOR_CAGR, clamp_forecast_return, enrich_holding_forecasts,
     estimate_benchmark_vol_pct, format_equilibrium_detail,
@@ -1250,13 +1251,108 @@ def build_report_payload(
         q_params,
     ).fetchall()
 
+    goog_live_pair = price_book.price_with_date_on_or_before(primary_sym_cfg, today_iso) if primary_sym_cfg else None
+    goog_live = goog_live_pair[1] if goog_live_pair else 0.0
+    goog_prev_close = 0.0
+    if goog_live_pair and primary_sym_cfg:
+        prev_lookup_iso = (date.fromisoformat(goog_live_pair[0]) - timedelta(days=1)).isoformat()
+        goog_prev_close = price_book.price_on_or_before(primary_sym_cfg, prev_lookup_iso) or 0.0
+
+    hist_cfg = cfg.get("historical_defaults", {})
+    backcast_ok = bool(hist_cfg.get("backcast_before_earliest_statement", True))
+    securities_map = state["securities"]
+    snapshots_by_pair = state["snapshots_by_pair"]
+    adjustments_by_pair = state["adjustments_by_pair"]
+    primary_pairs = [
+        (aid, sid, securities_map[sid])
+        for (aid, sid) in sorted(snapshots_by_pair.keys())
+        if sid in securities_map
+        and securities_map[sid]["is_scrapeable"]
+        and primary_sym_family
+        and (
+            securities_map[sid]["symbol_or_code"] in primary_sym_family
+            or (securities_map[sid].get("quote_symbol") or "").upper() in primary_sym_family
+        )
+    ]
+
+    today_goog_val = sum(
+        float(it["market_value"])
+        for it in cur_eval["items"]
+        if primary_sym_family
+        and (
+            it["symbol_or_code"] in primary_sym_family
+            or (it.get("quote_symbol") or "").upper() in primary_sym_family
+        )
+    )
+    today_goog_shares = sum(
+        float(it["quantity"])
+        for it in cur_eval["items"]
+        if primary_sym_family
+        and (
+            it["symbol_or_code"] in primary_sym_family
+            or (it.get("quote_symbol") or "").upper() in primary_sym_family
+        )
+    )
+    today_non_goog_val = round(max(0.0, total_now - today_goog_val), 2)
+
     timeline: list[dict[str, Any]] = []
     for r in bar_rows:
         dt = date.fromisoformat(r["bar_date"])
-        is_today = r["bar_kind"] == "TODAY" or r["bar_date"] == today_iso
+        bar_iso = r["bar_date"]
+        is_today = r["bar_kind"] == "TODAY" or bar_iso == today_iso
+        is_future = (r["bar_kind"] == "FORECAST" or bar_iso > today_iso) and not is_today
+        if is_future:
+            bar_goog_shares = round(today_goog_shares, 6)
+            bar_non_goog_val = today_non_goog_val
+            bar_goog_px = round(goog_live, 4)
+            prim_proj_rel_sh = round(
+                sum(
+                    float(tr["total_qty"])
+                    for tr in state["gsu_tranches"]
+                    if today_iso < tr["vest_date"] <= bar_iso
+                    and (not primary_sym_family or (tr.get("symbol") or "").strip().upper() in primary_sym_family)
+                ),
+                6,
+            )
+        elif is_today:
+            bar_goog_shares = round(today_goog_shares, 6)
+            bar_non_goog_val = today_non_goog_val
+            bar_goog_px = round(goog_live, 4)
+            prim_proj_rel_sh = 0.0
+        else:
+            bar_goog_shares = 0.0
+            bar_goog_val = 0.0
+            for aid, sid, sec in primary_pairs:
+                qty, ref_snap = resolve_scrapeable_quantity(
+                    bar_iso,
+                    snapshots_by_pair.get((aid, sid), []),
+                    adjustments_by_pair.get((aid, sid), []),
+                    backcast_before_earliest=backcast_ok,
+                )
+                if qty <= 0 or ref_snap is None:
+                    continue
+                val, _unit_pr, _prov = value_scrapeable_holding(
+                    sec["quote_symbol"],
+                    qty,
+                    ref_snap,
+                    bar_iso,
+                    price_book,
+                )
+                if val == 0:
+                    continue
+                bar_goog_shares += qty
+                bar_goog_val += val
+            bar_goog_shares = round(bar_goog_shares, 6)
+            bar_non_goog_val = round(max(0.0, float(r["vested_total"]) - bar_goog_val), 2)
+            bar_goog_px = round(
+                (price_book.price_on_or_before(primary_sym_cfg, bar_iso) or 0.0) if primary_sym_cfg else 0.0,
+                4,
+            )
+            prim_proj_rel_sh = 0.0
+
         timeline.append(
             {
-                "iso": r["bar_date"],
+                "iso": bar_iso,
                 "shortLbl": "Today*" if is_today else dt.strftime("%b %d '%y"),
                 "monthLbl": dt.strftime("%b '%y"),
                 "yearLbl": str(dt.year),
@@ -1265,18 +1361,15 @@ def build_report_payload(
                 "vestedTotal": round(float(r["vested_total"]), 2),
                 "projRelGross": round(float(r["projected_release_gross"]), 2),
                 "projRelShares": round(float(r["projected_release_shares"]), 3),
+                "primProjRelShares": prim_proj_rel_sh,
+                "vested_shares": bar_goog_shares,
+                "nonGoogVal": bar_non_goog_val,
+                "googPrice": bar_goog_px,
                 "buckets": json.loads(r["bucket_totals_json"]),
                 "accounts": json.loads(r["account_totals_json"]),
                 "assets": json.loads(r["asset_totals_json"]),
             }
         )
-
-    goog_live_pair = price_book.price_with_date_on_or_before(primary_sym_cfg, today_iso) if primary_sym_cfg else None
-    goog_live = goog_live_pair[1] if goog_live_pair else 0.0
-    goog_prev_close = 0.0
-    if goog_live_pair and primary_sym_cfg:
-        prev_lookup_iso = (date.fromisoformat(goog_live_pair[0]) - timedelta(days=1)).isoformat()
-        goog_prev_close = price_book.price_on_or_before(primary_sym_cfg, prev_lookup_iso) or 0.0
     net_rate = _compute_gsu_net_retention_rate(state, today_date, cfg)
     future_tranches = [t for t in state["gsu_tranches"] if t["vest_date"] > today_iso]
     hist_releases_to_date = [r for r in state.get("gsu_releases_history", []) if r["vest_date"] <= today_iso]

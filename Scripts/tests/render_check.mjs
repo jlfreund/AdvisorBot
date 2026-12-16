@@ -1030,16 +1030,36 @@ await page.evaluate(() => {
   }
 });
 
-const checks = await page.evaluate(() => ({
-  modelCardsCount: document.querySelectorAll('#models-cards-container .model-card').length,
-  kpiTotal: (document.getElementById('kpi-total') || {}).textContent || '',
-  simKpi: (document.getElementById('sim-kpi-inheritance') || {}).textContent || '',
-  simSolvency: (document.getElementById('sim-kpi-solvency') || {}).textContent || '',
-  simTax: (document.getElementById('sim-kpi-taxdrag') || {}).textContent || '',
-  simRows: document.querySelectorAll('#sim-liq-tbody tr').length,
-  capsulesCount: document.querySelectorAll('.mdl-in-capsule').length,
-  goldKpiCardsCount: document.querySelectorAll('.mdl-kpi-card').length,
-}));
+const checks = await page.evaluate(() => {
+  // Verify Google Target Prices collapsible drawer expands, draws SVG curves, and switches window presets cleanly
+  let tpOk = false;
+  const tpPanel = document.getElementById('target-prices-panel');
+  const tpBody = document.getElementById('target-prices-body');
+  if (tpPanel && tpBody && typeof toggleTargetPricesDrawer === 'function') {
+    toggleTargetPricesDrawer();
+    const openDisplay = getComputedStyle(tpBody).display;
+    const tpSvg = document.getElementById('tp-svg');
+    const tpNav = document.getElementById('tp-nav-svg');
+    if (openDisplay === 'block' && tpSvg && tpNav && tpNav.innerHTML.length > 0) {
+      tpApplyPreset('historical');
+      tpApplyPreset('all');
+      tpOk = true;
+    }
+    toggleTargetPricesDrawer();
+  }
+  return {
+    tpOk,
+    modelCardsCount: document.querySelectorAll('#models-cards-container .model-card').length,
+    kpiTotal: (document.getElementById('kpi-total') || {}).textContent || '',
+    simKpi: (document.getElementById('sim-kpi-inheritance') || {}).textContent || '',
+    simSolvency: (document.getElementById('sim-kpi-solvency') || {}).textContent || '',
+    simTax: (document.getElementById('sim-kpi-taxdrag') || {}).textContent || '',
+    simRows: document.querySelectorAll('#sim-liq-tbody tr').length,
+    capsulesCount: document.querySelectorAll('.mdl-in-capsule').length,
+    goldKpiCardsCount: document.querySelectorAll('.mdl-kpi-card').length,
+  };
+});
+if (!checks.tpOk) throw new Error('Google Target Prices collapsible chart failed render/toggle verification');
 
 // Optional two-household check for the isolated release walkthrough.
 const otherFixture = process.env.ADVISORBOT_SECOND_FIXTURE;
