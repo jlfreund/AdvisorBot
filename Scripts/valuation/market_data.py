@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import concurrent.futures
+import http.client
 import json
+import socket
 import urllib.parse
 import urllib.request
 from datetime import date, datetime, time, timedelta, timezone
@@ -13,6 +15,72 @@ from typing import Any
 from db.database import PortfolioDB, utc_now_iso
 
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
+
+
+def _create_ipv4_first_connection(
+    address: tuple[str, int],
+    timeout: float | None = socket._GLOBAL_DEFAULT_TIMEOUT,
+    source_address: tuple[str, int] | None = None,
+) -> socket.socket:
+    """Resolve DNS and try IPv4 endpoints before IPv6 so broken IPv6 routes fail fast."""
+    host, port = address
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    ordered = sorted(infos, key=lambda item: 0 if item[0] == socket.AF_INET else 1)
+    effective_timeout = None if timeout is socket._GLOBAL_DEFAULT_TIMEOUT else timeout
+    connect_cap = 2.5 if effective_timeout is None else min(float(effective_timeout), 2.5)
+    last_exc: OSError | None = None
+    for family, socktype, proto, _canon, sockaddr in ordered:
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(family, socktype, proto)
+            sock.settimeout(connect_cap)
+            if source_address is not None:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            sock.settimeout(effective_timeout)
+            return sock
+        except OSError as exc:
+            last_exc = exc
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    if last_exc is not None:
+        raise last_exc
+    raise OSError(f"getaddrinfo returns an empty list for {host}:{port}")
+
+
+class _IPv4FirstHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection preferring IPv4 addresses ahead of IPv6."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._create_connection = _create_ipv4_first_connection
+
+
+class _IPv4FirstHTTPSHandler(urllib.request.HTTPSHandler):
+    """HTTPSHandler using `_IPv4FirstHTTPSConnection` for Yahoo Finance endpoints."""
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(
+            _IPv4FirstHTTPSConnection,
+            req,
+            context=self._context,
+            check_hostname=self._check_hostname,
+        )
+
+
+_YAHOO_OPENER = urllib.request.build_opener(_IPv4FirstHTTPSHandler())
+
+
+def _fetch_yahoo_json(url: str, *, timeout: float = 8.0) -> dict[str, Any]:
+    """Fetch JSON from Yahoo Finance, preferring IPv4 while honoring monkeypatched `urlopen` in tests."""
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    urlopen_is_stdlib = getattr(urllib.request.urlopen, "__module__", "") == "urllib.request"
+    opener = _YAHOO_OPENER.open if urlopen_is_stdlib else urllib.request.urlopen
+    with opener(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 
 def to_friday(d: date) -> date:
@@ -38,10 +106,7 @@ def _fetch_yahoo_chart(
     p2 = int(datetime.combine(end_date + timedelta(days=2), time.max, tzinfo=timezone.utc).timestamp())
     enc_sym = urllib.parse.quote(quote_symbol)
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{enc_sym}?interval={interval}&period1={p1}&period2={p2}"
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-
-    with urllib.request.urlopen(req, timeout=12) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
+    payload = _fetch_yahoo_json(url, timeout=12.0)
 
     result = payload["chart"]["result"][0]
     meta = result.get("meta", {})
@@ -413,10 +478,8 @@ def fetch_quote_snapshot(symbol: str = "", *, custom_aliases: dict[str, str] | N
     last_error = f"Symbol '{sym}' not found on Yahoo Finance"
     for cand in candidates:
         url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(cand)}?interval=1m&range=1d"
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         try:
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
+            payload = _fetch_yahoo_json(url, timeout=5.0)
             res_list = payload.get("chart", {}).get("result") or []
             if not res_list:
                 continue
